@@ -169,6 +169,8 @@ void onStateChanged(passport::LinkState state) {
     case passport::LinkState::Bound:
       drawBound();
       break;
+    case passport::LinkState::Showing:
+      break;
     case passport::LinkState::Fault:
       drawFault();
       break;
