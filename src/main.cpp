@@ -4,7 +4,9 @@
 #include <esp_mac.h>
 
 #include <memory>
+#include <mutex>
 #include <string>
+#include <vector>
 
 #include "link/LinkFramer.h"
 #include "link/LinkSession.h"
@@ -19,6 +21,11 @@ passport::LinkFramer g_framer;
 passport::PassportBle g_ble;
 std::unique_ptr<passport::LinkSession> g_session;
 Preferences g_prefs;
+
+// BLE 写回调运行在 nimble_host 任务且栈很小：只把原始字节搬进缓冲，
+// 真正的分帧/JSON/notify 全部挪到 loop() 主任务，避免 host 任务栈溢出重启。
+std::mutex g_rxMutex;
+std::vector<uint8_t> g_rxPending;
 
 int displayWidth() { return M5.Display.width(); }
 int displayHeight() { return M5.Display.height(); }
@@ -214,7 +221,11 @@ void setup() {
   });
 
   g_ble.setRxCallback([](const uint8_t* data, size_t len) {
-    g_framer.push(data, len, millis());
+    if (data == nullptr || len == 0) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(g_rxMutex);
+    g_rxPending.insert(g_rxPending.end(), data, data + len);
   });
   g_ble.setConnectCallback([](uint16_t mtu) {
     g_session->setMtu(mtu);
@@ -247,6 +258,18 @@ void setup() {
 
 void loop() {
   M5.update();
+  {
+    std::vector<uint8_t> batch;
+    {
+      std::lock_guard<std::mutex> lock(g_rxMutex);
+      if (!g_rxPending.empty()) {
+        batch.swap(g_rxPending);
+      }
+    }
+    if (!batch.empty()) {
+      g_framer.push(batch.data(), batch.size(), millis());
+    }
+  }
   g_framer.poll(millis());
   if (g_session) {
     g_session->tick(millis());
