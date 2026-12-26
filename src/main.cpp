@@ -86,6 +86,7 @@ uint32_t g_msgSeq = 0;
 bool g_errorReported = false;
 bool g_viewSent = false;
 bool g_wifiWasConnected = false;
+bool g_paused = false;
 
 void drawHeader(const char* label) {
   M5.Display.fillRect(0, 0, M5.Display.width(), 22, TFT_DARKGREEN);
@@ -525,6 +526,28 @@ void handleSerialConfig() {
               std::to_string(WiFi.status()) + " info=" + g_lastInfo);
     } else if (line == "refresh") {
       pushViewForPeer();
+    } else if (line == "pause") {
+      g_paused = true;
+      logLine("paused: releasing badge link");
+      if (g_client != nullptr) {
+        if (g_client->isConnected()) g_client->disconnect();
+        NimBLEDevice::deleteClient(g_client);
+        g_client = nullptr;
+      }
+      g_rx = nullptr;
+      g_tx = nullptr;
+      g_peerShortId.clear();
+      g_framer.reset();
+      g_lastInfo = "paused";
+      g_state = GatewayState::kError;
+      drawState();
+    } else if (line == "resume") {
+      g_paused = false;
+      g_lastInfo = "resumed";
+      g_state = GatewayState::kScanning;
+      g_nextScanAtMs = millis();
+      drawState();
+      logLine("resumed");
     }
     line.clear();
   }
@@ -647,7 +670,8 @@ void loop() {
     }
   }
 
-  if ((g_state == GatewayState::kScanning || g_state == GatewayState::kError) &&
+  if (!g_paused &&
+      (g_state == GatewayState::kScanning || g_state == GatewayState::kError) &&
       !g_scanResult.load() && millis() >= g_nextScanAtMs) {
     g_scanResult.store(false);
     g_targetAddress.clear();
