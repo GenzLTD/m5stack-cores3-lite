@@ -81,9 +81,11 @@ uint32_t g_lastPingAtMs = 0;
 uint32_t g_nextScanAtMs = 0;
 uint32_t g_nextRefreshAtMs = 0;
 uint32_t g_boundAtMs = 0;
+uint32_t g_resultUntilMs = 0;
 uint32_t g_msgSeq = 0;
 bool g_errorReported = false;
 bool g_viewSent = false;
+bool g_wifiWasConnected = false;
 
 void drawHeader(const char* label) {
   M5.Display.fillRect(0, 0, M5.Display.width(), 22, TFT_DARKGREEN);
@@ -268,7 +270,9 @@ bool parseResultView(const std::string& body, GatewayView& out) {
     if (value != nullptr) out.lines.push_back(value);
   }
   out.ttlSeconds = doc["ttl_s"] | 60;
-  return !out.lines.empty();
+  // Looma's empty-state payload has status="empty" and lines=[]; that is a
+  // valid live response and must not be replaced by the degraded fallback.
+  return true;
 }
 
 bool httpGet(const std::string& url, std::string& body, int& code) {
@@ -333,7 +337,7 @@ GatewayView buildDegradedView(const std::string& shortId) {
 
 void pushViewForPeer() {
   if (g_peerShortId.empty()) return;
-  if (WiFi.status() != WL_CONNECTED && millis() - g_boundAtMs < 8000) {
+  if (WiFi.status() != WL_CONNECTED && millis() - g_boundAtMs < 15000) {
     g_lastInfo = "waiting for wifi";
     g_nextRefreshAtMs = millis() + 1000;
     drawState();
@@ -345,6 +349,7 @@ void pushViewForPeer() {
     view.ttlSeconds = 30;
   }
   sendResult(view);
+  g_resultUntilMs = millis() + view.ttlSeconds * 1000;
   // device-link-v1 rejects a new result_show while the badge is still
   // showing the previous one (BUSY); wait past the TTL before refreshing.
   g_nextRefreshAtMs = millis() + (view.ttlSeconds + 5) * 1000;
@@ -469,7 +474,11 @@ void handleFrame(const std::string& frame) {
   } else if (std::strcmp(type, "pong") == 0) {
     logLine("pong");
   } else if (std::strcmp(type, "err") == 0) {
-    logLine(std::string("peer err: ") + (doc["d"]["code"] | ""));
+    const std::string code = doc["d"]["code"] | "";
+    logLine("peer err: " + code);
+    if (code == "BUSY" && g_resultUntilMs > millis()) {
+      g_nextRefreshAtMs = g_resultUntilMs + 1000;
+    }
   }
 }
 
@@ -606,6 +615,22 @@ void loop() {
     logLine("hello timeout");
     g_lastInfo = "hello timeout";
     if (g_client != nullptr && g_client->isConnected()) g_client->disconnect();
+  }
+
+  const bool wifiNow = WiFi.status() == WL_CONNECTED;
+  if (wifiNow != g_wifiWasConnected) {
+    g_wifiWasConnected = wifiNow;
+    std::string wifiMsg =
+        std::string("wifi ") + (wifiNow ? "connected" : "lost");
+    if (wifiNow) {
+      wifiMsg += " ip=" + std::string(WiFi.localIP().toString().c_str());
+    }
+    logLine(wifiMsg);
+    if (wifiNow && g_state == GatewayState::kBound) {
+      g_lastInfo = "wifi ready";
+      g_nextRefreshAtMs = millis() + 1000;
+      drawState();
+    }
   }
 
   if (g_state == GatewayState::kBound) {
