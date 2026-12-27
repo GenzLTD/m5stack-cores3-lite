@@ -1,0 +1,7 @@
+# Keep every text file in the repository LF-terminated.
+#
+# GitHub Actions runs the `run:` blocks of a workflow on a Linux runner with
+# bash; a CRLF-terminated script leaves a stray \r on every line and breaks
+# the step (e.g. `pio: command not found`). Windows contributors therefore
+# get LF in their working tree as well.
+* text=auto eol=lf

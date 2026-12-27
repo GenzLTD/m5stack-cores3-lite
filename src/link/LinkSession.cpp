@@ -125,7 +125,11 @@ bool LinkSession::parseHello(JsonDocument& doc, const std::string& id) {
     return false;
   }
   bool match = false;
-  for (JsonVariant value : doc["d"]["proto"].as<JsonArray>()) {
+  // Bind the array to a local first: doc["d"]["proto"] yields a temporary
+  // MemberProxy, and iterating over it directly leaves the loop variable
+  // referring to that temporary (-Wdangling-reference).
+  const JsonArray protos = doc["d"]["proto"].as<JsonArray>();
+  for (JsonVariant value : protos) {
     if (value.as<int>() == kProtoVersion) {
       match = true;
     }
@@ -159,7 +163,8 @@ void LinkSession::handleResultShow(JsonDocument& doc, const std::string& id,
   result.status = status == nullptr ? "" : status;
   result.headline = headline == nullptr ? "" : headline;
   result.ttlSeconds = payload["ttl_s"] | 0;
-  for (JsonVariant line : payload["lines"].as<JsonArray>()) {
+  const JsonArray lines = payload["lines"].as<JsonArray>();
+  for (JsonVariant line : lines) {
     const char* value = line | "";
     result.lines.push_back(value == nullptr ? "" : value);
   }
