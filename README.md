@@ -68,3 +68,6 @@ Every dependency is pinned to an exact version in `platformio.ini` — an
 unpinned dependency would let an upstream release turn an unrelated pull
 request red. When bumping one, bump the matching pin in
 `.github/workflows/ci.yml` (ArduinoJson) as well.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the pull request flow and the
+required checks.
