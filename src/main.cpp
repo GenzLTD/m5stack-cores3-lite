@@ -35,7 +35,7 @@ constexpr const char* kPassportTxUuid = "02536e6f-96a2-4efb-91ae-d133d27a084e";
 constexpr uint32_t kHelloTimeoutMs = 10000;
 constexpr uint32_t kPingIntervalMs = 10000;
 constexpr uint32_t kWifiWaitMs = 15000;
-constexpr int kMaxPeers = 2;
+constexpr int kMaxPeers = 3;
 
 #ifndef GATEWAY_WIFI_SSID
 #define GATEWAY_WIFI_SSID ""
@@ -556,7 +556,7 @@ class PeerClientCallbacks : public NimBLEClientCallbacks {
 };
 
 std::array<PeerClientCallbacks, kMaxPeers> g_clientCallbacks = {
-    PeerClientCallbacks(0), PeerClientCallbacks(1)};
+    PeerClientCallbacks(0), PeerClientCallbacks(1), PeerClientCallbacks(2)};
 
 class ScanCallbacks : public NimBLEAdvertisedDeviceCallbacks {
   void onResult(NimBLEAdvertisedDevice* device) override {
