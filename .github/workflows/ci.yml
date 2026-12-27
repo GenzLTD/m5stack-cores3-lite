@@ -1,0 +1,100 @@
+name: CI
+
+# The main branch ruleset lists the three jobs below as required status
+# checks. A check that never reports can never satisfy a required check, so
+# the pull_request trigger runs unconditionally — including for
+# documentation-only pull requests. A path filter here would leave those
+# pull requests permanently BLOCKED with
+# `Required status check "..." is expected`.
+#
+# The push trigger is the second confirmation that main is still green; it
+# runs the same jobs because a partial run would not tell us much.
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Protocol logic (framing + session state machine) runs on the build
+  # machine, so a change to the device-link contract is caught without
+  # flashing a board.
+  host-tests:
+    name: host tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Fetch ArduinoJson (pinned to the version in platformio.ini)
+        run: |
+          git clone --depth 1 --branch v7.4.3 \
+            https://github.com/bblanchon/ArduinoJson.git .deps/ArduinoJson
+
+      - name: Build and run host tests
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          g++ -std=c++17 -Wall -Wextra -Werror -Wno-unused-parameter \
+            -isystem .deps/ArduinoJson/src \
+            -Itests/stubs -Isrc \
+            tests/test_link_protocol.cpp \
+            src/link/LinkFramer.cpp \
+            src/link/LinkSession.cpp \
+            -o build/host-tests
+          ./build/host-tests
+
+  firmware-cores3:
+    name: PlatformIO firmware build (CoreS3-Lite)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+
+      - name: Cache PlatformIO packages
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.platformio
+          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+          restore-keys: |
+            pio-${{ runner.os }}-
+
+      - name: Install PlatformIO
+        run: pip install --disable-pip-version-check platformio==6.2.0
+
+      - name: Build firmware (m5stack-cores3)
+        run: pio run -e m5stack-cores3
+
+  firmware-sticks3:
+    name: PlatformIO firmware build (StickS3)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+
+      - name: Cache PlatformIO packages
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.platformio
+          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+          restore-keys: |
+            pio-${{ runner.os }}-
+
+      - name: Install PlatformIO
+        run: pip install --disable-pip-version-check platformio==6.2.0
+
+      - name: Build firmware (m5stack-sticks3)
+        run: pio run -e m5stack-sticks3
