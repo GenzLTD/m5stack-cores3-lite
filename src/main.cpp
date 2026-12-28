@@ -41,6 +41,18 @@ constexpr uint32_t kPingIntervalMs = 10000;
 constexpr uint32_t kWifiWaitMs = 15000;
 constexpr int kMaxPeers = 3;
 
+// The hub holds kMaxPeers badge links as BLE central plus one Harmony link as
+// BLE peripheral. NimBLE keeps every role in a single host connection pool
+// (ble_hs_conn_pool) and a single client list, so that pool has to fit all of
+// them at once. The default is 3, which would silently cost one badge link.
+// Without this guard an environment that forgets
+// -DCONFIG_BT_NIMBLE_MAX_CONNECTIONS still compiles and simply serves fewer
+// peers than kMaxPeers promises.
+static_assert(NIMBLE_MAX_CONNECTIONS >= kMaxPeers + 1,
+              "NimBLE connection pool too small: the hub needs kMaxPeers badge "
+              "links plus one Harmony link. Set "
+              "-DCONFIG_BT_NIMBLE_MAX_CONNECTIONS=4.");
+
 #ifndef GATEWAY_WIFI_SSID
 #define GATEWAY_WIFI_SSID ""
 #endif
