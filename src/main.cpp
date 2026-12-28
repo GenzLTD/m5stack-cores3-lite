@@ -1,12 +1,12 @@
-// M5StickS3 gateway firmware (draft):
-//   Passport (BLE GATT server, device-link-v1) <-- BLE central --> M5 gateway
-//   M5 gateway <-- Wi-Fi HTTPS --> 106 (jobfair passport view endpoint)
+// M5StickS3 gateway firmware: multi-badge BLE central + WiFi/106.
 //
-// The gateway speaks the companion side of device-link-v1: it connects to a
-// badge, sends hello, waits for hello_ack, fetches a view from 106 and pushes
-// result_show to the badge. Without Wi-Fi or 106 it still completes the BLE
-// leg and pushes an explicit degraded result_show so the badge shows offline
-// rather than pretending to be live.
+// Primary path (issue #23 decision):
+//   AI Passport (BLE peripheral) <-- BLE central x N --> M5 StickS3 hub
+//   M5 hub <-- Wi-Fi HTTPS --> 106 (/v1/jobfair/passport/view)
+//
+// BLE is only used for badge identity/result_show on this hub path; the badge
+// does not run WiFi/ESP-NOW. Up to kMaxPeers badges are tracked as independent
+// sessions so a card room can be hosted on M5 later.
 
 #include <Arduino.h>
 #include <M5Unified.h>
@@ -17,6 +17,7 @@
 #include <ArduinoJson.h>
 #include <NimBLEDevice.h>
 
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <mutex>
@@ -24,15 +25,33 @@
 #include <vector>
 
 #include "link/LinkFramer.h"
+#include "link/ResultView.h"
+
+using passport::GatewayView;
+using passport::parseResultView;
 
 namespace {
 
-constexpr const char* kGatewayFw = "m5-gateway/0.1.0";
+constexpr const char* kGatewayFw = "m5-hub/0.2.0";
 constexpr const char* kPassportServiceUuid = "f037f70b-31a1-4734-864f-bf17913f39bc";
 constexpr const char* kPassportRxUuid = "0c289b39-d3e3-46e2-99e0-a8f1f5a0d555";
 constexpr const char* kPassportTxUuid = "02536e6f-96a2-4efb-91ae-d133d27a084e";
 constexpr uint32_t kHelloTimeoutMs = 10000;
 constexpr uint32_t kPingIntervalMs = 10000;
+constexpr uint32_t kWifiWaitMs = 15000;
+constexpr int kMaxPeers = 3;
+
+// The hub holds kMaxPeers badge links as BLE central plus one Harmony link as
+// BLE peripheral. NimBLE keeps every role in a single host connection pool
+// (ble_hs_conn_pool) and a single client list, so that pool has to fit all of
+// them at once. The default is 3, which would silently cost one badge link.
+// Without this guard an environment that forgets
+// -DCONFIG_BT_NIMBLE_MAX_CONNECTIONS still compiles and simply serves fewer
+// peers than kMaxPeers promises.
+static_assert(NIMBLE_MAX_CONNECTIONS >= kMaxPeers + 1,
+              "NimBLE connection pool too small: the hub needs kMaxPeers badge "
+              "links plus one Harmony link. Set "
+              "-DCONFIG_BT_NIMBLE_MAX_CONNECTIONS=4.");
 
 #ifndef GATEWAY_WIFI_SSID
 #define GATEWAY_WIFI_SSID ""
@@ -41,142 +60,101 @@ constexpr uint32_t kPingIntervalMs = 10000;
 #define GATEWAY_WIFI_PASS ""
 #endif
 
-enum class GatewayState {
-  kScanning,
+enum class PeerState {
+  kFree = 0,
   kConnecting,
   kHello,
   kBound,
-  kError,
+  kDisconnected,
 };
 
-struct GatewayView {
-  std::string kind = "jobfair.checkin";
-  std::string status = "degraded";
-  std::string headline;
-  std::vector<std::string> lines;
-  uint32_t ttlSeconds = 60;
+struct Peer {
+  PeerState state = PeerState::kFree;
+  NimBLEClient* client = nullptr;
+  NimBLERemoteCharacteristic* rx = nullptr;
+  NimBLERemoteCharacteristic* tx = nullptr;
+  passport::LinkFramer framer;
+  std::string address;
+  std::string shortId;
+  std::string fw;
+  std::vector<uint8_t> rxPending;
+  uint32_t stateAtMs = 0;
+  uint32_t lastPingAtMs = 0;
+  uint32_t nextRefreshAtMs = 0;
+  uint32_t boundAtMs = 0;
+  uint32_t resultUntilMs = 0;
+  uint32_t msgSeq = 0;
+  std::string lastInfo;
 };
 
-passport::LinkFramer g_framer;
+std::array<Peer, kMaxPeers> g_peers;
+std::mutex g_dataMutex;
 Preferences g_prefs;
-NimBLEClient* g_client = nullptr;
-NimBLERemoteCharacteristic* g_rx = nullptr;
-NimBLERemoteCharacteristic* g_tx = nullptr;
 NimBLEScan* g_scan = nullptr;
-
-std::mutex g_rxMutex;
-std::vector<uint8_t> g_rxPending;
-std::string g_targetAddress;
-std::atomic<bool> g_disconnected{false};
-std::atomic<bool> g_scanResult{false};
-
-GatewayState g_state = GatewayState::kScanning;
-std::string g_peerShortId;
-std::string g_peerFw;
+NimBLEServer* g_harmonyServer = nullptr;
+NimBLECharacteristic* g_harmonyTx = nullptr;
+passport::LinkFramer g_harmonyFramer;
+std::string g_harmonyPending;
+bool g_harmonyConnected = false;
+uint16_t g_harmonyMtu = 23;
+uint32_t g_harmonyMsgSeq = 0;
 std::string g_wifiSsid;
 std::string g_wifiPass;
-std::string g_lastInfo = "starting";
-uint32_t g_stateAtMs = 0;
-uint32_t g_lastPingAtMs = 0;
-uint32_t g_nextScanAtMs = 0;
-uint32_t g_nextRefreshAtMs = 0;
-uint32_t g_boundAtMs = 0;
-uint32_t g_resultUntilMs = 0;
-uint32_t g_msgSeq = 0;
-bool g_errorReported = false;
-bool g_viewSent = false;
-bool g_wifiWasConnected = false;
+std::string g_targetAddress;
+bool g_scanResult = false;
 bool g_paused = false;
+bool g_wifiWasConnected = false;
+uint32_t g_nextScanAtMs = 0;
+uint32_t g_lastDisplayAtMs = 0;
 
-void drawHeader(const char* label) {
-  M5.Display.fillRect(0, 0, M5.Display.width(), 22, TFT_DARKGREEN);
-  M5.Display.setTextSize(1);
-  M5.Display.setTextColor(TFT_WHITE, TFT_DARKGREEN);
-  M5.Display.setCursor(4, 7);
-  M5.Display.printf("M5 GATEWAY  %s", label);
+void logPeer(int index, const std::string& text) {
+  Serial.printf("[gw:%d] %s\n", index, text.c_str());
 }
 
-const char* stateLabel(GatewayState state) {
-  switch (state) {
-    case GatewayState::kScanning: return "SCANNING";
-    case GatewayState::kConnecting: return "CONNECTING";
-    case GatewayState::kHello: return "HELLO";
-    case GatewayState::kBound: return "BOUND";
-    case GatewayState::kError: return "ERROR";
-    default: return "?";
+std::string addressSuffix(const std::string& address) {
+  if (address.size() <= 5) return address;
+  return address.substr(address.size() - 5);
+}
+
+bool isSavedPeerAddress(const std::string& address) {
+  for (int i = 0; i < kMaxPeers; i++) {
+    if (g_peers[i].state != PeerState::kFree &&
+        g_peers[i].address == address) {
+      return true;
+    }
   }
+  return false;
 }
 
-void drawStatus(const char* title, const char* line1, const char* line2,
-                const char* footer) {
-  M5.Display.fillScreen(TFT_BLACK);
-  drawHeader(stateLabel(g_state));
-  M5.Display.setTextColor(TFT_GREEN, TFT_BLACK);
-  M5.Display.setTextSize(2);
-  M5.Display.setCursor(6, 38);
-  M5.Display.printf("%s", title);
-  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
-  M5.Display.setTextSize(1);
-  M5.Display.setCursor(6, 78);
-  M5.Display.printf("%s", line1);
-  M5.Display.setCursor(6, 96);
-  M5.Display.printf("%s", line2);
-  M5.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-  M5.Display.setCursor(6, M5.Display.height() - 28);
-  M5.Display.printf("%s", footer);
-}
-
-void drawState() {
-  const bool wifiOk = WiFi.status() == WL_CONNECTED;
-  const char* wifi = wifiOk ? "wifi ok" : "wifi offline";
-  switch (g_state) {
-    case GatewayState::kScanning:
-      drawStatus("SCAN", "looking for Passport", wifi,
-                 g_lastInfo.empty() ? "waiting for badge" : g_lastInfo.c_str());
-      break;
-    case GatewayState::kConnecting:
-      drawStatus("LINK", "connecting", g_targetAddress.c_str(), wifi);
-      break;
-    case GatewayState::kHello:
-      drawStatus("HELLO", "waiting for hello_ack", wifi, "device-link-v1");
-      break;
-    case GatewayState::kBound:
-      drawStatus("READY", g_peerShortId.empty() ? "-" : g_peerShortId.c_str(),
-                 wifi, g_lastInfo.c_str());
-      break;
-    case GatewayState::kError:
-    default:
-      drawStatus("FAULT", "link error", wifi,
-                 g_lastInfo.empty() ? "retrying" : g_lastInfo.c_str());
-      break;
-  }
-}
-
-void setState(GatewayState next) {
-  g_state = next;
-  g_stateAtMs = millis();
-  drawState();
-}
-
-std::string maskSecrets(const std::string& text) {
-  return text;
-}
-
-void logLine(const std::string& text) {
-  Serial.printf("[gw] %s\n", maskSecrets(text).c_str());
-}
-
-std::string nextMessageId() {
-  g_msgSeq++;
-  return "gw-" + std::to_string(g_msgSeq);
-}
-
-size_t utf8Length(const std::string& text) {
-  size_t count = 0;
-  for (unsigned char c : text) {
-    if ((c & 0xC0) != 0x80) count++;
+int activeCount(PeerState state) {
+  int count = 0;
+  for (int i = 0; i < kMaxPeers; i++) {
+    if (g_peers[i].state == state) count++;
   }
   return count;
+}
+
+int connectedPeerCount() {
+  int count = 0;
+  for (int i = 0; i < kMaxPeers; i++) {
+    if (g_peers[i].state == PeerState::kHello ||
+        g_peers[i].state == PeerState::kBound) {
+      count++;
+    }
+  }
+  return count;
+}
+
+int findFreePeer() {
+  for (int i = 0; i < kMaxPeers; i++) {
+    if (g_peers[i].state == PeerState::kFree) return i;
+  }
+  return -1;
+}
+
+std::string nextMessageId(Peer& peer) {
+  peer.msgSeq++;
+  return "hub-" + std::to_string(peer.msgSeq);
 }
 
 std::string truncateUtf8(const std::string& text, size_t maxChars) {
@@ -191,44 +169,227 @@ std::string truncateUtf8(const std::string& text, size_t maxChars) {
   return text;
 }
 
-bool sendFrame(const std::string& frame) {
-  if (g_client == nullptr || !g_client->isConnected() || g_rx == nullptr) {
-    logLine("send skipped: not connected");
+void drawHeader(const char* label) {
+  M5.Display.fillRect(0, 0, M5.Display.width(), 22, TFT_DARKGREEN);
+  M5.Display.setTextSize(1);
+  M5.Display.setTextColor(TFT_WHITE, TFT_DARKGREEN);
+  M5.Display.setCursor(4, 7);
+  M5.Display.printf("M5 HUB %s", label);
+}
+
+bool sendFrame(Peer& peer, const std::string& frame);
+
+void restartHarmonyAdvertising() {
+  NimBLEAdvertising* advertising = NimBLEDevice::getAdvertising();
+  if (advertising == nullptr) return;
+  // addServiceUUID appends to the advertised UUID list and is not idempotent.
+  // On every Harmony disconnect this function runs, so a plain add would grow
+  // the list without bound. Only one copy fits in the 31-byte advertising
+  // packet anyway: the second copy no longer fits, the service UUID list is
+  // marked incomplete, and the vector keeps growing for the lifetime of the
+  // device. This advertising instance belongs to the hub alone -- M5Unified
+  // never touches it -- so clearing it first keeps exactly one copy.
+  advertising->removeServices();
+  advertising->addServiceUUID(kPassportServiceUuid);
+  advertising->setName("Passport-HUB1");
+  advertising->setScanResponse(true);
+  advertising->start();
+}
+
+void sendHarmonyFrame(const std::string& frame) {
+  if (!g_harmonyConnected || g_harmonyTx == nullptr) return;
+  std::string wire = frame;
+  if (wire.empty() || wire.back() != '\n') wire.push_back('\n');
+  const uint16_t chunkSize =
+      g_harmonyMtu > 3 ? static_cast<uint16_t>(g_harmonyMtu - 3) : 20;
+  size_t offset = 0;
+  while (offset < wire.size()) {
+    const size_t remaining = wire.size() - offset;
+    const size_t length = remaining < chunkSize ? remaining : chunkSize;
+    g_harmonyTx->setValue(
+        reinterpret_cast<const uint8_t*>(wire.data() + offset), length);
+    g_harmonyTx->notify();
+    offset += length;
+  }
+  logPeer(-1, "tx harmony " + frame.substr(0, 120));
+}
+
+void handleHarmonyFrame(const std::string& frame) {
+  logPeer(-1, "rx harmony " + frame.substr(0, 160));
+  JsonDocument doc;
+  if (deserializeJson(doc, frame) != DeserializationError::Ok) return;
+  const char* type = doc["t"] | "";
+  const char* id = doc["m"] | "";
+  if (std::strcmp(type, "hello") == 0) {
+    JsonDocument ack;
+    ack["v"] = 1;
+    ack["t"] = "hello_ack";
+    ack["m"] = id;
+    JsonObject d = ack["d"].to<JsonObject>();
+    JsonArray proto = d["proto"].to<JsonArray>();
+    proto.add(1);
+    d["fw"] = kGatewayFw;
+    d["short_id"] = "HUB1";
+    d["entry_url"] = "";
+    JsonObject screen = d["screen"].to<JsonObject>();
+    screen["w"] = M5.Display.width();
+    screen["h"] = M5.Display.height();
+    d["keys"] = 2;
+    d["psram"] = true;
+    std::string out;
+    serializeJson(ack, out);
+    sendHarmonyFrame(out);
+  } else if (std::strcmp(type, "result_show") == 0) {
+    for (int i = 0; i < kMaxPeers; i++) {
+      if (g_peers[i].state == PeerState::kBound) {
+        logPeer(i, "forward result_show from Harmony");
+        sendFrame(g_peers[i], frame);
+      }
+    }
+    JsonDocument ack;
+    ack["v"] = 1;
+    ack["t"] = "result_ack";
+    ack["m"] = id;
+    JsonObject d = ack["d"].to<JsonObject>();
+    d["shown"] = true;
+    std::string out;
+    serializeJson(ack, out);
+    sendHarmonyFrame(out);
+  } else if (std::strcmp(type, "ping") == 0) {
+    JsonDocument pong;
+    pong["v"] = 1;
+    pong["t"] = "pong";
+    pong["m"] = id;
+    pong["d"].to<JsonObject>();
+    std::string out;
+    serializeJson(pong, out);
+    sendHarmonyFrame(out);
+  }
+}
+
+class HarmonyServerCallbacks : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer* server) override {
+    g_harmonyConnected = true;
+    g_harmonyFramer.reset();
+    const std::vector<uint16_t> ids = server->getPeerDevices();
+    if (!ids.empty()) {
+      const uint16_t mtu = server->getPeerMTU(ids.front());
+      if (mtu >= 23) g_harmonyMtu = mtu;
+    }
+    logPeer(-1, "harmony connected mtu=" + std::to_string(g_harmonyMtu));
+  }
+  void onDisconnect(NimBLEServer* server) override {
+    (void)server;
+    g_harmonyConnected = false;
+    g_harmonyFramer.reset();
+    logPeer(-1, "harmony disconnected");
+    restartHarmonyAdvertising();
+  }
+  void onMTUChange(uint16_t mtu, ble_gap_conn_desc* desc) override {
+    (void)desc;
+    if (mtu >= 23) g_harmonyMtu = mtu;
+  }
+};
+
+class HarmonyRxCallbacks : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* character) override {
+    const NimBLEAttValue& value = character->getValue();
+    if (value.size() == 0) return;
+    std::lock_guard<std::mutex> lock(g_dataMutex);
+    g_harmonyPending.append(reinterpret_cast<const char*>(value.data()),
+                             value.size());
+  }
+};
+
+HarmonyServerCallbacks g_harmonyServerCallbacks;
+HarmonyRxCallbacks g_harmonyRxCallbacks;
+
+void setupHarmonyServer() {
+  g_harmonyServer = NimBLEDevice::createServer();
+  if (g_harmonyServer == nullptr) return;
+  g_harmonyServer->setCallbacks(&g_harmonyServerCallbacks, false);
+  g_harmonyServer->advertiseOnDisconnect(true);
+  NimBLEService* service = g_harmonyServer->createService(kPassportServiceUuid);
+  if (service == nullptr) return;
+  NimBLECharacteristic* rx = service->createCharacteristic(
+      kPassportRxUuid, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+  if (rx != nullptr) rx->setCallbacks(&g_harmonyRxCallbacks);
+  g_harmonyTx = service->createCharacteristic(kPassportTxUuid,
+                                              NIMBLE_PROPERTY::NOTIFY);
+  service->start();
+  restartHarmonyAdvertising();
+}
+
+void drawHubState() {
+  const char* title = g_paused ? "PAUSED" : "SCANNING";
+  if (activeCount(PeerState::kConnecting) > 0) title = "CONNECTING";
+  else if (connectedPeerCount() > 0) {
+    title = activeCount(PeerState::kBound) > 0 ? "BOUND" : "HELLO";
+  }
+  M5.Display.fillScreen(TFT_BLACK);
+  drawHeader(title);
+  M5.Display.setTextColor(TFT_GREEN, TFT_BLACK);
+  M5.Display.setTextSize(2);
+  M5.Display.setCursor(6, 34);
+  M5.Display.printf("PEERS %d/%d", connectedPeerCount(), kMaxPeers);
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  M5.Display.setTextSize(1);
+  M5.Display.setCursor(6, 68);
+  M5.Display.printf("wifi %s  phone %s",
+                    WiFi.status() == WL_CONNECTED ? "ok" : "off",
+                    g_harmonyConnected ? "on" : "-");
+  int y = 86;
+  for (int i = 0; i < kMaxPeers && y < M5.Display.height() - 14; i++) {
+    const Peer& p = g_peers[i];
+    if (p.state == PeerState::kFree) continue;
+    M5.Display.setCursor(6, y);
+    const char* st = p.state == PeerState::kBound ? "B"
+                      : p.state == PeerState::kHello ? "H"
+                      : p.state == PeerState::kConnecting ? "C"
+                                                          : "X";
+    M5.Display.printf("%d %s %s %s", i + 1, addressSuffix(p.address).c_str(),
+                      p.shortId.empty() ? "-" : p.shortId.c_str(), st);
+    y += 14;
+  }
+}
+
+bool sendFrame(Peer& peer, const std::string& frame) {
+  if (peer.client == nullptr || !peer.client->isConnected() ||
+      peer.rx == nullptr) {
     return false;
   }
   std::string wire = frame;
-  if (wire.empty() || wire.back() != '\n') {
-    wire.push_back('\n');
-  }
+  if (wire.empty() || wire.back() != '\n') wire.push_back('\n');
   const bool ok =
-      g_rx->writeValue(reinterpret_cast<const uint8_t*>(wire.data()),
-                       wire.size(), true);
-  if (!ok) {
-    logLine("write failed");
-  }
+      peer.rx->writeValue(reinterpret_cast<const uint8_t*>(wire.data()),
+                          wire.size(), true);
+  if (!ok) logPeer(-1, "write failed");
   return ok;
 }
 
-void sendHello() {
-  const std::string id = nextMessageId();
+void sendHello(int index) {
+  Peer& peer = g_peers[index];
+  const std::string id = nextMessageId(peer);
   const std::string frame =
       std::string("{\"v\":1,\"t\":\"hello\",\"m\":\"") + id +
       "\",\"d\":{\"proto\":[1],\"client\":\"" + kGatewayFw + "\"}}";
-  logLine("tx hello " + id);
-  sendFrame(frame);
-  g_lastPingAtMs = millis();
+  logPeer(index, "tx hello " + id);
+  sendFrame(peer, frame);
+  peer.lastPingAtMs = millis();
 }
 
-void sendPing() {
-  const std::string id = nextMessageId();
+void sendPing(int index) {
+  Peer& peer = g_peers[index];
+  const std::string id = nextMessageId(peer);
   const std::string frame =
       std::string("{\"v\":1,\"t\":\"ping\",\"m\":\"") + id + "\",\"d\":{}}";
-  sendFrame(frame);
-  g_lastPingAtMs = millis();
+  sendFrame(peer, frame);
+  peer.lastPingAtMs = millis();
 }
 
-void sendResult(const GatewayView& view) {
-  const std::string id = nextMessageId();
+void sendResult(int index, const GatewayView& view) {
+  Peer& peer = g_peers[index];
+  const std::string id = nextMessageId(peer);
   JsonDocument doc;
   doc["v"] = 1;
   doc["t"] = "result_show";
@@ -246,34 +407,8 @@ void sendResult(const GatewayView& view) {
                                                               : view.ttlSeconds);
   std::string frame;
   serializeJson(doc, frame);
-  logLine("tx result_show " + frame);
-  sendFrame(frame);
-  g_viewSent = true;
-}
-
-bool parseResultView(const std::string& body, GatewayView& out) {
-  JsonDocument doc;
-  if (deserializeJson(doc, body) != DeserializationError::Ok) {
-    return false;
-  }
-  const char* kind = doc["kind"] | "";
-  const char* status = doc["status"] | "";
-  const char* headline = doc["headline"] | "";
-  if (kind[0] == '\0' || status[0] == '\0' || headline[0] == '\0') {
-    return false;
-  }
-  out.kind = kind;
-  out.status = status;
-  out.headline = headline;
-  out.lines.clear();
-  for (JsonVariant line : doc["lines"].as<JsonArray>()) {
-    const char* value = line | "";
-    if (value != nullptr) out.lines.push_back(value);
-  }
-  out.ttlSeconds = doc["ttl_s"] | 60;
-  // Looma's empty-state payload has status="empty" and lines=[]; that is a
-  // valid live response and must not be replaced by the degraded fallback.
-  return true;
+  logPeer(index, "tx result_show " + frame);
+  sendFrame(peer, frame);
 }
 
 bool httpGet(const std::string& url, std::string& body, int& code) {
@@ -282,8 +417,6 @@ bool httpGet(const std::string& url, std::string& body, int& code) {
     return false;
   }
   WiFiClientSecure secure;
-  // Prototype only: 106 uses a public certificate; pin/CA validation is a
-  // release item. The payload contains only the short_id lookup key.
   secure.setInsecure();
   HTTPClient http;
   http.setConnectTimeout(4000);
@@ -293,9 +426,7 @@ bool httpGet(const std::string& url, std::string& body, int& code) {
     return false;
   }
   code = http.GET();
-  if (code == 200) {
-    body = http.getString().c_str();
-  }
+  if (code == 200) body = http.getString().c_str();
   http.end();
   return code == 200;
 }
@@ -304,24 +435,15 @@ bool fetchViewFrom106(const std::string& shortId, GatewayView& out) {
   const std::string base = "https://api.szbolent.com";
   std::string body;
   int code = 0;
-  const std::string viewUrl =
-      base + "/v1/jobfair/passport/view?short_id=" + shortId;
-  if (httpGet(viewUrl, body, code)) {
-    if (parseResultView(body, out)) {
-      g_lastInfo = "106 view ok";
-      return true;
-    }
+  if (httpGet(base + "/v1/jobfair/passport/view?short_id=" + shortId, body,
+              code)) {
+    if (parseResultView(body, out)) return true;
   }
-  logLine("passport/view code=" + std::to_string(code));
-  const std::string legacyUrl =
-      base + "/v1/device-link/result?kind=jobfair.checkin&short_id=" + shortId;
-  if (httpGet(legacyUrl, body, code)) {
-    if (parseResultView(body, out)) {
-      g_lastInfo = "106 result ok";
-      return true;
-    }
+  if (httpGet(base + "/v1/device-link/result?kind=jobfair.checkin&short_id=" +
+                   shortId,
+              body, code)) {
+    if (parseResultView(body, out)) return true;
   }
-  logLine("device-link/result code=" + std::to_string(code));
   return false;
 }
 
@@ -330,128 +452,44 @@ GatewayView buildDegradedView(const std::string& shortId) {
   view.kind = "jobfair.checkin";
   view.status = "degraded";
   view.headline = "PASSPORT-" + shortId;
-  view.lines.push_back("M5 gateway online");
+  view.lines.push_back("M5 hub online");
   view.lines.push_back("106 view unavailable");
-  view.ttlSeconds = 60;
+  view.ttlSeconds = 30;
   return view;
 }
 
-void pushViewForPeer() {
-  if (g_peerShortId.empty()) return;
-  if (WiFi.status() != WL_CONNECTED && millis() - g_boundAtMs < 15000) {
-    g_lastInfo = "waiting for wifi";
-    g_nextRefreshAtMs = millis() + 1000;
-    drawState();
+void pushViewForPeer(int index) {
+  Peer& peer = g_peers[index];
+  if (peer.state != PeerState::kBound || peer.shortId.empty()) return;
+  if (WiFi.status() != WL_CONNECTED &&
+      millis() - peer.boundAtMs < kWifiWaitMs) {
+    peer.lastInfo = "waiting for wifi";
+    peer.nextRefreshAtMs = millis() + 1000;
     return;
   }
   GatewayView view;
-  if (!fetchViewFrom106(g_peerShortId, view)) {
-    view = buildDegradedView(g_peerShortId);
-    view.ttlSeconds = 30;
+  if (!fetchViewFrom106(peer.shortId, view)) {
+    view = buildDegradedView(peer.shortId);
   }
-  sendResult(view);
-  g_resultUntilMs = millis() + view.ttlSeconds * 1000;
-  // device-link-v1 rejects a new result_show while the badge is still
-  // showing the previous one (BUSY); wait past the TTL before refreshing.
-  g_nextRefreshAtMs = millis() + (view.ttlSeconds + 5) * 1000;
-  drawState();
+  sendResult(index, view);
+  peer.resultUntilMs = millis() + view.ttlSeconds * 1000;
+  peer.nextRefreshAtMs = millis() + (view.ttlSeconds + 5) * 1000;
+  peer.lastInfo = view.status;
+  drawHubState();
 }
 
-void resetLinkState() {
-  g_framer.reset();
-  g_peerShortId.clear();
-  g_peerFw.clear();
-  g_viewSent = false;
-  g_lastInfo = "disconnected";
+void pushViewToAll() {
+  for (int i = 0; i < kMaxPeers; i++) {
+    if (g_peers[i].state == PeerState::kBound) pushViewForPeer(i);
+  }
 }
 
-class ClientCallbacks : public NimBLEClientCallbacks {
-  void onDisconnect(NimBLEClient* pClient) override {
-    (void)pClient;
-    g_disconnected.store(true);
-  }
-};
-
-class ScanCallbacks : public NimBLEAdvertisedDeviceCallbacks {
-  void onResult(NimBLEAdvertisedDevice* device) override {
-    if (device == nullptr) return;
-    const std::string name = device->getName();
-    const bool looksLikePassport =
-        name.rfind("Passport-", 0) == 0 ||
-        device->isAdvertisingService(NimBLEUUID(kPassportServiceUuid));
-    if (!looksLikePassport) return;
-    g_targetAddress = device->getAddress().toString();
-    g_scanResult.store(true);
-    if (g_scan != nullptr) g_scan->stop();
-  }
-};
-
-ClientCallbacks g_clientCallbacks;
-ScanCallbacks g_scanCallbacks;
-
-void connectToBadge(const std::string& address) {
-  setState(GatewayState::kConnecting);
-  g_lastInfo = "starting client";
-  g_client = NimBLEDevice::createClient();
-  if (g_client == nullptr) {
-    g_lastInfo = "createClient failed";
-    setState(GatewayState::kError);
-    return;
-  }
-  g_client->setClientCallbacks(&g_clientCallbacks, false);
-  g_client->setConnectTimeout(6);
-  logLine("connecting to " + address);
-  if (!g_client->connect(NimBLEAddress(address))) {
-    logLine("connect failed");
-    NimBLEDevice::deleteClient(g_client);
-    g_client = nullptr;
-    g_lastInfo = "connect failed";
-    setState(GatewayState::kError);
-    g_nextScanAtMs = millis() + 1000;
-    return;
-  }
-  logLine("connected mtu=" + std::to_string(g_client->getMTU()));
-  NimBLERemoteService* service =
-      g_client->getService(NimBLEUUID(kPassportServiceUuid));
-  if (service == nullptr) {
-    g_lastInfo = "service missing";
-    logLine("passport service missing");
-    g_client->disconnect();
-    return;
-  }
-  g_rx = service->getCharacteristic(NimBLEUUID(kPassportRxUuid));
-  g_tx = service->getCharacteristic(NimBLEUUID(kPassportTxUuid));
-  if (g_rx == nullptr || g_tx == nullptr) {
-    g_lastInfo = "characteristic missing";
-    logLine("passport characteristic missing");
-    g_client->disconnect();
-    return;
-  }
-  if (!g_tx->subscribe(true, [](NimBLERemoteCharacteristic* chr,
-                                uint8_t* data, size_t len, bool notify) {
-        (void)chr;
-        (void)notify;
-        if (data == nullptr || len == 0) return;
-        std::lock_guard<std::mutex> lock(g_rxMutex);
-        g_rxPending.insert(g_rxPending.end(), data, data + len);
-      })) {
-    g_lastInfo = "subscribe failed";
-    logLine("subscribe failed");
-    g_client->disconnect();
-    return;
-  }
-  logLine("subscribed tx");
-  g_peerShortId.clear();
-  g_framer.reset();
-  sendHello();
-  setState(GatewayState::kHello);
-}
-
-void handleFrame(const std::string& frame) {
-  logLine("rx " + frame);
+void handleFrame(int index, const std::string& frame) {
+  Peer& peer = g_peers[index];
+  logPeer(index, "rx " + frame);
   JsonDocument doc;
   if (deserializeJson(doc, frame) != DeserializationError::Ok) {
-    logLine("bad json");
+    logPeer(index, "bad json");
     return;
   }
   const char* type = doc["t"] | "";
@@ -459,28 +497,140 @@ void handleFrame(const std::string& frame) {
     const char* shortId = doc["d"]["short_id"] | "";
     const char* fw = doc["d"]["fw"] | "";
     if (shortId[0] == '\0') {
-      g_lastInfo = "hello_ack missing short_id";
-      logLine(g_lastInfo);
+      peer.lastInfo = "hello_ack missing short_id";
       return;
     }
-    g_peerShortId = shortId;
-    g_peerFw = fw;
-    g_boundAtMs = millis();
-    g_lastInfo = "bound " + g_peerShortId;
-    setState(GatewayState::kBound);
-    logLine("bound peer=" + g_peerShortId + " fw=" + g_peerFw);
-    pushViewForPeer();
+    peer.shortId = shortId;
+    peer.fw = fw;
+    peer.boundAtMs = millis();
+    peer.state = PeerState::kBound;
+    peer.lastInfo = "bound";
+    logPeer(index, "bound peer=" + peer.shortId + " fw=" + peer.fw +
+                       " addr=" + peer.address);
+    drawHubState();
+    pushViewForPeer(index);
   } else if (std::strcmp(type, "result_ack") == 0) {
-    logLine("result_ack shown=" + std::string(doc["d"]["shown"] | false ? "1" : "0"));
+    const bool shown = doc["d"]["shown"] | false;
+    logPeer(index, std::string("result_ack shown=") + (shown ? "1" : "0"));
   } else if (std::strcmp(type, "pong") == 0) {
-    logLine("pong");
+    logPeer(index, "pong");
   } else if (std::strcmp(type, "err") == 0) {
     const std::string code = doc["d"]["code"] | "";
-    logLine("peer err: " + code);
-    if (code == "BUSY" && g_resultUntilMs > millis()) {
-      g_nextRefreshAtMs = g_resultUntilMs + 1000;
+    logPeer(index, "peer err: " + code);
+    if (code == "BUSY" && peer.resultUntilMs > millis()) {
+      peer.nextRefreshAtMs = peer.resultUntilMs + 1000;
     }
   }
+}
+
+void cleanupPeer(int index, const char* reason) {
+  Peer& peer = g_peers[index];
+  if (peer.state == PeerState::kFree) return;
+  logPeer(index, std::string("cleanup: ") + reason + " addr=" + peer.address);
+  if (peer.client != nullptr) {
+    if (peer.client->isConnected()) peer.client->disconnect();
+    NimBLEDevice::deleteClient(peer.client);
+  }
+  peer = Peer{};
+  drawHubState();
+}
+
+class PeerClientCallbacks : public NimBLEClientCallbacks {
+ public:
+  explicit PeerClientCallbacks(int index) : index_(index) {}
+  void onDisconnect(NimBLEClient* pClient) override {
+    (void)pClient;
+    if (g_peers[index_].state != PeerState::kFree) {
+      g_peers[index_].state = PeerState::kDisconnected;
+      g_peers[index_].lastInfo = "disconnected";
+    }
+  }
+
+ private:
+  int index_;
+};
+
+std::array<PeerClientCallbacks, kMaxPeers> g_clientCallbacks = {
+    PeerClientCallbacks(0), PeerClientCallbacks(1), PeerClientCallbacks(2)};
+
+class ScanCallbacks : public NimBLEAdvertisedDeviceCallbacks {
+  void onResult(NimBLEAdvertisedDevice* device) override {
+    if (device == nullptr) return;
+    const std::string name = device->getName();
+    const std::string address = device->getAddress().toString();
+    // Only connect to badges that explicitly identify as Passport-*; matching
+    // only the shared service UUID could pull in unrelated peers.
+    if (name.rfind("Passport-", 0) != 0) return;
+    logPeer(-1, "scan candidate name=" + name + " addr=" + address);
+    if (isSavedPeerAddress(address)) return;
+    g_targetAddress = address;
+    g_scanResult = true;
+    if (g_scan != nullptr) g_scan->stop();
+  }
+};
+
+ScanCallbacks g_scanCallbacks;
+
+bool startPeerConnection(const std::string& address) {
+  const int index = findFreePeer();
+  if (index < 0) return false;
+  Peer& peer = g_peers[index];
+  peer = Peer{};
+  peer.state = PeerState::kConnecting;
+  peer.address = address;
+  peer.framer.setFrameCallback(
+      [index](const std::string& frame) { handleFrame(index, frame); });
+  peer.framer.setErrorCallback([index](const char* code) {
+    logPeer(index, std::string("codec error: ") + (code == nullptr ? "" : code));
+  });
+  drawHubState();
+  logPeer(index, "connecting " + address);
+  peer.client = NimBLEDevice::createClient();
+  if (peer.client == nullptr) {
+    peer = Peer{};
+    return false;
+  }
+  peer.client->setClientCallbacks(&g_clientCallbacks[index], false);
+  peer.client->setConnectTimeout(6);
+  if (!peer.client->connect(NimBLEAddress(address))) {
+    logPeer(index, "connect failed");
+    NimBLEDevice::deleteClient(peer.client);
+    peer = Peer{};
+    drawHubState();
+    return false;
+  }
+  logPeer(index, "connected mtu=" + std::to_string(peer.client->getMTU()));
+  NimBLERemoteService* service =
+      peer.client->getService(NimBLEUUID(kPassportServiceUuid));
+  if (service == nullptr) {
+    logPeer(index, "service missing");
+    cleanupPeer(index, "service missing");
+    return false;
+  }
+  peer.rx = service->getCharacteristic(NimBLEUUID(kPassportRxUuid));
+  peer.tx = service->getCharacteristic(NimBLEUUID(kPassportTxUuid));
+  if (peer.rx == nullptr || peer.tx == nullptr) {
+    cleanupPeer(index, "characteristic missing");
+    return false;
+  }
+  if (!peer.tx->subscribe(true, [index](NimBLERemoteCharacteristic* chr,
+                                       uint8_t* data, size_t len, bool notify) {
+        (void)chr;
+        (void)notify;
+        if (data == nullptr || len == 0) return;
+        std::lock_guard<std::mutex> lock(g_dataMutex);
+        g_peers[index].rxPending.insert(g_peers[index].rxPending.end(), data,
+                                        data + len);
+      })) {
+    cleanupPeer(index, "subscribe failed");
+    return false;
+  }
+  logPeer(index, "subscribed tx");
+  peer.state = PeerState::kHello;
+  peer.stateAtMs = millis();
+  sendHello(index);
+  drawHubState();
+  return true;
 }
 
 void setupWifi() {
@@ -489,12 +639,12 @@ void setupWifi() {
   if (g_wifiSsid.empty()) g_wifiSsid = GATEWAY_WIFI_SSID;
   if (g_wifiPass.empty()) g_wifiPass = GATEWAY_WIFI_PASS;
   if (g_wifiSsid.empty()) {
-    logLine("wifi credentials missing; send 'wifi <ssid> <pass>' on serial");
+    logPeer(-1, "wifi credentials missing; send 'wifi <ssid> <pass>'");
     return;
   }
   WiFi.mode(WIFI_STA);
   WiFi.begin(g_wifiSsid.c_str(), g_wifiPass.c_str());
-  logLine("wifi connecting ssid=" + g_wifiSsid);
+  logPeer(-1, "wifi connecting ssid=" + g_wifiSsid);
 }
 
 void handleSerialConfig() {
@@ -514,42 +664,85 @@ void handleSerialConfig() {
         const std::string pass = line.substr(split + 1);
         g_prefs.putString("wifi_ssid", ssid.c_str());
         g_prefs.putString("wifi_pass", pass.c_str());
-        logLine("wifi saved; reconnecting");
-        WiFi.disconnect();
         g_wifiSsid = ssid;
         g_wifiPass = pass;
+        WiFi.disconnect();
         WiFi.begin(g_wifiSsid.c_str(), g_wifiPass.c_str());
+        logPeer(-1, "wifi saved; reconnecting");
       }
     } else if (line == "status") {
-      logLine("state=" + std::string(stateLabel(g_state)) + " peer=" +
-              g_peerShortId + " wifi=" +
-              std::to_string(WiFi.status()) + " info=" + g_lastInfo);
+      for (int i = 0; i < kMaxPeers; i++) {
+        const Peer& p = g_peers[i];
+        if (p.state == PeerState::kFree) continue;
+        logPeer(i, std::string("peer ") + p.address + " state=" +
+                       std::to_string(static_cast<int>(p.state)) +
+                       " short=" + p.shortId + " info=" + p.lastInfo);
+      }
+      logPeer(-1, std::string("wifi=") + std::to_string(WiFi.status()) +
+                       " heap=" + std::to_string(ESP.getFreeHeap()));
     } else if (line == "refresh") {
-      pushViewForPeer();
+      pushViewToAll();
     } else if (line == "pause") {
       g_paused = true;
-      logLine("paused: releasing badge link");
-      if (g_client != nullptr) {
-        if (g_client->isConnected()) g_client->disconnect();
-        NimBLEDevice::deleteClient(g_client);
-        g_client = nullptr;
-      }
-      g_rx = nullptr;
-      g_tx = nullptr;
-      g_peerShortId.clear();
-      g_framer.reset();
-      g_lastInfo = "paused";
-      g_state = GatewayState::kError;
-      drawState();
+      for (int i = 0; i < kMaxPeers; i++) cleanupPeer(i, "paused");
+      drawHubState();
+      logPeer(-1, "paused");
     } else if (line == "resume") {
       g_paused = false;
-      g_lastInfo = "resumed";
-      g_state = GatewayState::kScanning;
       g_nextScanAtMs = millis();
-      drawState();
-      logLine("resumed");
+      drawHubState();
+      logPeer(-1, "resumed");
     }
     line.clear();
+  }
+}
+
+void tickPeers() {
+  for (int i = 0; i < kMaxPeers; i++) {
+    Peer& peer = g_peers[i];
+    if (peer.state == PeerState::kFree) continue;
+
+    if (peer.state == PeerState::kDisconnected) {
+      cleanupPeer(i, "disconnected");
+      g_nextScanAtMs = millis() + 200;
+      continue;
+    }
+
+    if (peer.state == PeerState::kHello &&
+        millis() - peer.stateAtMs >= kHelloTimeoutMs) {
+      logPeer(i, "hello timeout");
+      cleanupPeer(i, "hello timeout");
+      g_nextScanAtMs = millis() + 200;
+      continue;
+    }
+
+    if (peer.client == nullptr || !peer.client->isConnected()) {
+      cleanupPeer(i, "client not connected");
+      g_nextScanAtMs = millis() + 200;
+      continue;
+    }
+
+    {
+      std::vector<uint8_t> batch;
+      {
+        std::lock_guard<std::mutex> lock(g_dataMutex);
+        if (!peer.rxPending.empty()) batch.swap(peer.rxPending);
+      }
+      if (!batch.empty()) {
+        peer.framer.push(batch.data(), batch.size(), millis());
+      }
+    }
+    peer.framer.poll(millis());
+
+    if (peer.state == PeerState::kBound) {
+      if (millis() - peer.lastPingAtMs >= kPingIntervalMs) {
+        sendPing(i);
+      }
+      if (peer.nextRefreshAtMs != 0 && millis() >= peer.nextRefreshAtMs) {
+        peer.nextRefreshAtMs = 0;
+        pushViewForPeer(i);
+      }
+    }
   }
 }
 
@@ -565,13 +758,16 @@ void setup() {
   M5.Display.setBrightness(128);
   M5.Display.fillScreen(TFT_BLACK);
 
-  NimBLEDevice::init("M5Gateway");
-
-  g_framer.setFrameCallback([](const std::string& frame) { handleFrame(frame); });
-  g_framer.setErrorCallback([](const char* code) {
-    logLine(std::string("codec error: ") + (code == nullptr ? "" : code));
+  NimBLEDevice::init("Passport-HUB1");
+  NimBLEDevice::setMTU(247);
+  NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+  g_harmonyFramer.setFrameCallback(
+      [](const std::string& frame) { handleHarmonyFrame(frame); });
+  g_harmonyFramer.setErrorCallback([](const char* code) {
+    logPeer(-1, std::string("harmony codec error: ") +
+                     (code == nullptr ? "" : code));
   });
-
+  setupHarmonyServer();
   g_scan = NimBLEDevice::getScan();
   g_scan->setAdvertisedDeviceCallbacks(&g_scanCallbacks, false);
   g_scan->setActiveScan(true);
@@ -579,122 +775,68 @@ void setup() {
   g_scan->setWindow(30);
 
   setupWifi();
-  setState(GatewayState::kScanning);
-  logLine("gateway ready");
+  drawHubState();
+  logPeer(-1, std::string("hub ready max_peers=") + std::to_string(kMaxPeers));
 }
 
 void loop() {
   M5.update();
   handleSerialConfig();
 
-  if (M5.BtnA.wasPressed()) {
-    logLine("BtnA: reconnect");
-    if (g_client != nullptr) {
-      if (g_client->isConnected()) g_client->disconnect();
-      NimBLEDevice::deleteClient(g_client);
-      g_client = nullptr;
-    }
-    g_rx = nullptr;
-    g_tx = nullptr;
-    g_peerShortId.clear();
-    g_framer.reset();
-    setState(GatewayState::kScanning);
-    g_nextScanAtMs = millis();
-  }
-  if (M5.BtnB.wasPressed()) {
-    logLine("BtnB: refresh view");
-    pushViewForPeer();
-  }
-
-  if (g_disconnected.exchange(false)) {
-    logLine("disconnected");
-    resetLinkState();
-    if (g_client != nullptr) {
-      NimBLEDevice::deleteClient(g_client);
-      g_client = nullptr;
-    }
-    g_rx = nullptr;
-    g_tx = nullptr;
-    g_peerShortId.clear();
-    g_state = GatewayState::kScanning;
-    g_nextScanAtMs = millis() + 500;
-    drawState();
-  }
-
-  {
-    std::vector<uint8_t> batch;
-    {
-      std::lock_guard<std::mutex> lock(g_rxMutex);
-      if (!g_rxPending.empty()) batch.swap(g_rxPending);
-    }
-    if (!batch.empty()) {
-      g_framer.push(batch.data(), batch.size(), millis());
-    }
-  }
-  g_framer.poll(millis());
-
-  if (g_state == GatewayState::kHello &&
-      millis() - g_stateAtMs >= kHelloTimeoutMs) {
-    logLine("hello timeout");
-    g_lastInfo = "hello timeout";
-    if (g_client != nullptr && g_client->isConnected()) g_client->disconnect();
-  }
-
   const bool wifiNow = WiFi.status() == WL_CONNECTED;
   if (wifiNow != g_wifiWasConnected) {
     g_wifiWasConnected = wifiNow;
-    std::string wifiMsg =
-        std::string("wifi ") + (wifiNow ? "connected" : "lost");
     if (wifiNow) {
-      wifiMsg += " ip=" + std::string(WiFi.localIP().toString().c_str());
-    }
-    logLine(wifiMsg);
-    if (wifiNow && g_state == GatewayState::kBound) {
-      g_lastInfo = "wifi ready";
-      g_nextRefreshAtMs = millis() + 1000;
-      drawState();
-    }
-  }
-
-  if (g_state == GatewayState::kBound) {
-    if (g_client == nullptr || !g_client->isConnected()) {
-      g_disconnected.store(true);
+      logPeer(-1, "wifi connected ip=" +
+                       std::string(WiFi.localIP().toString().c_str()));
+      pushViewToAll();
     } else {
-      if (millis() - g_lastPingAtMs >= kPingIntervalMs) {
-        sendPing();
-      }
-      if (g_nextRefreshAtMs != 0 && millis() >= g_nextRefreshAtMs) {
-        g_nextRefreshAtMs = 0;
-        pushViewForPeer();
-      }
+      logPeer(-1, "wifi lost");
     }
+    drawHubState();
   }
 
-  if (!g_paused &&
-      (g_state == GatewayState::kScanning || g_state == GatewayState::kError) &&
-      !g_scanResult.load() && millis() >= g_nextScanAtMs) {
-    g_scanResult.store(false);
+  tickPeers();
+
+  {
+    std::string harmonyBatch;
+    {
+      std::lock_guard<std::mutex> lock(g_dataMutex);
+      if (!g_harmonyPending.empty()) harmonyBatch.swap(g_harmonyPending);
+    }
+    if (!harmonyBatch.empty()) {
+      g_harmonyFramer.push(reinterpret_cast<const uint8_t*>(harmonyBatch.data()),
+                           harmonyBatch.size(), millis());
+    }
+    g_harmonyFramer.poll(millis());
+  }
+
+  if (!g_paused && findFreePeer() >= 0 && !g_scanResult &&
+      millis() >= g_nextScanAtMs) {
     g_targetAddress.clear();
+    g_scanResult = false;
     if (g_scan != nullptr && !g_scan->isScanning()) {
       g_scan->start(2, false);
     }
-    if (g_scanResult.load() && !g_targetAddress.empty()) {
-      g_scanResult.store(false);
-      connectToBadge(g_targetAddress);
-    } else if (g_state == GatewayState::kScanning) {
-      g_nextScanAtMs = millis() + 200;
+    if (g_scanResult && !g_targetAddress.empty()) {
+      const std::string address = g_targetAddress;
+      g_targetAddress.clear();
+      g_scanResult = false;
+      if (!isSavedPeerAddress(address)) {
+        startPeerConnection(address);
+      }
     } else {
-      g_nextScanAtMs = millis() + 1500;
-      setState(GatewayState::kScanning);
+      g_nextScanAtMs = millis() + 200;
     }
   }
 
-  static uint32_t lastLogAt = 0;
-  if (millis() - lastLogAt >= 5000) {
-    lastLogAt = millis();
-    logLine(std::string("status state=") + stateLabel(g_state) + " peer=" +
-            g_peerShortId + " wifi=" + std::to_string(WiFi.status()) +
-            " heap=" + std::to_string(static_cast<unsigned>(ESP.getFreeHeap())));
+  if (millis() - g_lastDisplayAtMs >= 5000) {
+    g_lastDisplayAtMs = millis();
+    logPeer(-1, std::string("status peers=") +
+                     std::to_string(connectedPeerCount()) +
+                     " wifi=" + std::to_string(WiFi.status()) +
+                     " heap=" + std::to_string(ESP.getFreeHeap()));
+    drawHubState();
   }
   delay(10);
 }

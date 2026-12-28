@@ -51,6 +51,18 @@ jobs:
             -o build/host-tests
           ./build/host-tests
 
+      - name: Build and run gateway result_view host tests
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          g++ -std=c++17 -Wall -Wextra -Werror -Wno-unused-parameter \
+            -isystem .deps/ArduinoJson/src \
+            -Itests/stubs -Isrc \
+            tests/test_result_view.cpp \
+            src/link/ResultView.cpp \
+            -o build/host-tests-result-view
+          ./build/host-tests-result-view
+
   firmware-cores3:
     name: PlatformIO firmware build (CoreS3-Lite)
     runs-on: ubuntu-latest
