@@ -25,6 +25,10 @@
 #include <vector>
 
 #include "link/LinkFramer.h"
+#include "link/ResultView.h"
+
+using passport::GatewayView;
+using passport::parseResultView;
 
 namespace {
 
@@ -50,14 +54,6 @@ enum class PeerState {
   kHello,
   kBound,
   kDisconnected,
-};
-
-struct GatewayView {
-  std::string kind = "jobfair.checkin";
-  std::string status = "degraded";
-  std::string headline;
-  std::vector<std::string> lines;
-  uint32_t ttlSeconds = 60;
 };
 
 struct Peer {
@@ -393,27 +389,6 @@ void sendResult(int index, const GatewayView& view) {
   serializeJson(doc, frame);
   logPeer(index, "tx result_show " + frame);
   sendFrame(peer, frame);
-}
-
-bool parseResultView(const std::string& body, GatewayView& out) {
-  JsonDocument doc;
-  if (deserializeJson(doc, body) != DeserializationError::Ok) return false;
-  const char* kind = doc["kind"] | "";
-  const char* status = doc["status"] | "";
-  const char* headline = doc["headline"] | "";
-  if (kind[0] == '\0' || status[0] == '\0' || headline[0] == '\0') {
-    return false;
-  }
-  out.kind = kind;
-  out.status = status;
-  out.headline = headline;
-  out.lines.clear();
-  for (JsonVariant line : doc["lines"].as<JsonArray>()) {
-    const char* value = line | "";
-    if (value != nullptr) out.lines.push_back(value);
-  }
-  out.ttlSeconds = doc["ttl_s"] | 60;
-  return true;
 }
 
 bool httpGet(const std::string& url, std::string& body, int& code) {
