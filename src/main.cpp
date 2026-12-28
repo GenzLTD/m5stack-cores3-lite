@@ -182,6 +182,14 @@ bool sendFrame(Peer& peer, const std::string& frame);
 void restartHarmonyAdvertising() {
   NimBLEAdvertising* advertising = NimBLEDevice::getAdvertising();
   if (advertising == nullptr) return;
+  // addServiceUUID appends to the advertised UUID list and is not idempotent.
+  // On every Harmony disconnect this function runs, so a plain add would grow
+  // the list without bound. Only one copy fits in the 31-byte advertising
+  // packet anyway: the second copy no longer fits, the service UUID list is
+  // marked incomplete, and the vector keeps growing for the lifetime of the
+  // device. This advertising instance belongs to the hub alone -- M5Unified
+  // never touches it -- so clearing it first keeps exactly one copy.
+  advertising->removeServices();
   advertising->addServiceUUID(kPassportServiceUuid);
   advertising->setName("Passport-HUB1");
   advertising->setScanResponse(true);
