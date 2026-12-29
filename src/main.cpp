@@ -13,6 +13,8 @@
 #include <Preferences.h>
 #include <WiFi.h>
 #include <WiFiClient.h>
+#include <DNSServer.h>
+#include <WebServer.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
@@ -34,7 +36,8 @@ using passport::parseResultView;
 
 namespace {
 
-constexpr const char* kGatewayFw = "m5-hub/0.2.0";
+constexpr const char* kGatewayFw = "m5-hub/0.3.0";
+constexpr const char* kProvisioningApPrefix = "AI-PASSPORT-";
 constexpr const char* kPassportServiceUuid = "f037f70b-31a1-4734-864f-bf17913f39bc";
 constexpr const char* kPassportRxUuid = "0c289b39-d3e3-46e2-99e0-a8f1f5a0d555";
 constexpr const char* kPassportTxUuid = "02536e6f-96a2-4efb-91ae-d133d27a084e";
@@ -157,6 +160,14 @@ bool g_wifiScanPending = false;
 uint32_t g_wifiScanStartMs = 0;
 uint32_t g_nextScanAtMs = 0;
 uint32_t g_lastDisplayAtMs = 0;
+DNSServer g_dnsServer;
+WebServer g_portalServer(80);
+bool g_provisioningActive = false;
+bool g_provisioningApOk = false;
+bool g_provisioningRebootPending = false;
+uint32_t g_provisioningRebootAtMs = 0;
+std::string g_provisioningApSsid;
+std::vector<String> g_portalNetworks;
 
 void logPeer(int index, const std::string& text) {
   Serial.printf("[gw:%d] %s\n", index, text.c_str());
@@ -274,6 +285,218 @@ void drawHeader(const char* label) {
   M5.Display.setTextColor(TFT_WHITE, TFT_DARKGREEN);
   M5.Display.setCursor(4, 7);
   M5.Display.printf("M5 HUB %s", label);
+}
+
+String htmlEscape(const String& input) {
+  String out;
+  out.reserve(input.length() + 8);
+  for (size_t i = 0; i < input.length(); ++i) {
+    const char c = input[i];
+    if (c == '&') {
+      out += "&amp;";
+    } else if (c == '<') {
+      out += "&lt;";
+    } else if (c == '>') {
+      out += "&gt;";
+    } else if (c == '"') {
+      out += "&quot;";
+    } else if (c == '\'') {
+      out += "&#39;";
+    } else {
+      out += c;
+    }
+  }
+  return out;
+}
+
+String buildProvisioningApName() {
+  String mac = WiFi.macAddress();
+  mac.replace(":", "");
+  for (size_t i = 0; i < mac.length(); ++i) {
+    char c = mac[i];
+    if (c >= 'a' && c <= 'z') mac[i] = static_cast<char>(c - 'a' + 'A');
+  }
+  const String suffix =
+      mac.length() >= 4 ? mac.substring(mac.length() - 4) : String("HUB");
+  return String(kProvisioningApPrefix) + suffix;
+}
+
+void drawProvisioningScreen() {
+  M5.Display.fillScreen(TFT_BLACK);
+  drawHeader("WIFI SETUP");
+  M5.Display.setTextSize(1);
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  M5.Display.setCursor(4, 30);
+  M5.Display.print("Hotspot:");
+  M5.Display.setTextColor(TFT_GREEN, TFT_BLACK);
+  M5.Display.setCursor(4, 43);
+  M5.Display.print(g_provisioningApSsid.c_str());
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  M5.Display.setCursor(4, 65);
+  M5.Display.print("Open browser:");
+  M5.Display.setTextColor(TFT_YELLOW, TFT_BLACK);
+  M5.Display.setCursor(4, 78);
+  M5.Display.print("192.168.4.1");
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  M5.Display.setCursor(4, 100);
+  M5.Display.print("2.4GHz WiFi only");
+  M5.Display.setCursor(4, 114);
+  M5.Display.print("Save and reboot");
+}
+
+String renderPortalPage(const String& message) {
+  String page;
+  page.reserve(4096);
+  page +=
+      "<!doctype html><html><head><meta charset='utf-8'>"
+      "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+      "<title>AI Passport WiFi</title><style>"
+      "body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;"
+      "margin:0;padding:22px;background:#f4f6f8;color:#17202a}"
+      "h1{font-size:22px;margin:0 0 6px}h2{font-size:15px;margin:18px 0 8px}"
+      "p{line-height:1.45;color:#4a5568}label{display:block;margin:8px 0 4px;"
+      "font-size:14px;font-weight:600}input[type=text],input[type=password]"
+      "{width:100%;box-sizing:border-box;padding:12px;border:1px solid #cbd5e0;"
+      "border-radius:8px;font-size:16px;margin-bottom:10px}"
+      ".net{background:#fff;border-radius:10px;padding:6px 12px;"
+      "box-shadow:0 1px 3px rgba(0,0,0,.08)}"
+      ".net label{font-weight:400;display:flex;align-items:center;gap:10px;"
+      "padding:10px 0;margin:0;border-bottom:1px solid #edf2f7}"
+      ".net label:last-child{border-bottom:0}"
+      ".net input{width:18px;height:18px}button{width:100%;padding:13px;"
+      "border:0;border-radius:8px;background:#0b8f6a;color:#fff;font-size:16px;"
+      "font-weight:600;margin-top:12px}.msg{background:#fff7e6;border:1px solid "
+      "#f6c56b;border-radius:8px;padding:10px;margin:12px 0}"
+      "</style></head><body><h1>AI Passport WiFi</h1>"
+      "<p>Choose a 2.4GHz WiFi network and enter its password. The hub will "
+      "restart and connect automatically.</p>";
+  if (!message.isEmpty()) {
+    page += "<div class='msg'>";
+    page += htmlEscape(message);
+    page += "</div>";
+  }
+  page += "<h2>Available networks</h2><div class='net'>";
+  for (const String& ssid : g_portalNetworks) {
+    page += "<label><input type='radio' name='ssid' value='";
+    page += htmlEscape(ssid);
+    page += "'><span>";
+    page += htmlEscape(ssid);
+    page += "</span></label>";
+  }
+  if (g_portalNetworks.empty()) {
+    page += "<p>No 2.4GHz networks found. You can enter the SSID manually.</p>";
+  }
+  page += "</div><form method='post' action='/save'>";
+  page += "<label>Other SSID (hidden network)</label>";
+  page +=
+      "<input type='text' name='manual_ssid' placeholder='SSID' "
+      "autocomplete='off'>";
+  page += "<label>Password</label>";
+  page +=
+      "<input type='password' name='pass' placeholder='WiFi password' "
+      "autocomplete='off'>";
+  page += "<button type='submit'>Save and restart</button></form>";
+  page +=
+      "<p style='font-size:12px;margin-top:16px'>Only 2.4GHz WiFi is supported. "
+      "Keep the phone connected to this hotspot until the save completes; it "
+      "has no internet access.</p></body></html>";
+  WiFi.scanDelete();
+  return page;
+}
+
+void handlePortalRoot() {
+  g_portalServer.send(200, "text/html; charset=utf-8", renderPortalPage(""));
+}
+
+void handlePortalSave() {
+  String ssid = g_portalServer.arg("manual_ssid");
+  ssid.trim();
+  if (ssid.isEmpty()) {
+    ssid = g_portalServer.arg("ssid");
+    ssid.trim();
+  }
+  const String pass = g_portalServer.arg("pass");
+  if (ssid.isEmpty() || ssid.length() > 32 || pass.length() > 64) {
+    g_portalServer.send(400, "text/html; charset=utf-8",
+                        renderPortalPage("Please choose a network first."));
+    return;
+  }
+  g_prefs.putString("wifi_ssid", ssid);
+  g_prefs.putString("wifi_pass", pass);
+  logPeer(-1, "provisioning saved ssid=" + std::string(ssid.c_str()));
+  g_portalServer.send(
+      200, "text/html; charset=utf-8",
+      String("<!doctype html><html><head><meta charset='utf-8'><meta "
+             "name='viewport' content='width=device-width,initial-scale=1'>"
+             "<title>Saved</title></head><body style='font-family:sans-serif;"
+             "padding:24px'><h1>WiFi saved</h1><p>The hub is restarting and "
+             "will connect automatically.</p></body></html>"));
+  g_provisioningRebootPending = true;
+  g_provisioningRebootAtMs = millis() + 1200;
+}
+
+void handlePortalNotFound() {
+  if (g_portalServer.method() == HTTP_GET) {
+    g_portalServer.sendHeader("Location", "http://192.168.4.1/", true);
+    g_portalServer.send(302, "text/plain", "");
+  } else {
+    g_portalServer.send(404, "text/plain", "not found");
+  }
+}
+
+void startProvisioningPortal() {
+  logPeer(-1, "starting provisioning portal");
+  WiFi.mode(WIFI_STA);
+  const int count = WiFi.scanNetworks();
+  g_portalNetworks.clear();
+  for (int i = 0; i < count; ++i) {
+    const String ssid = WiFi.SSID(i);
+    if (ssid.isEmpty()) continue;
+    bool duplicate = false;
+    for (const String& previous : g_portalNetworks) {
+      if (previous == ssid) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (!duplicate) g_portalNetworks.push_back(ssid);
+  }
+  WiFi.scanDelete();
+  WiFi.mode(WIFI_AP);
+  const String apName = buildProvisioningApName();
+  g_provisioningApSsid = apName.c_str();
+  const bool ok = WiFi.softAP(g_provisioningApSsid.c_str());
+  g_provisioningApOk = ok;
+  logPeer(-1, "provisioning AP " + g_provisioningApSsid +
+                  (ok ? " started" : " failed"));
+  g_dnsServer.start(53, "*", WiFi.softAPIP());
+  g_portalServer.on("/", HTTP_GET, handlePortalRoot);
+  g_portalServer.on("/save", HTTP_POST, handlePortalSave);
+  g_portalServer.onNotFound(handlePortalNotFound);
+  g_portalServer.begin();
+  g_provisioningActive = true;
+  drawProvisioningScreen();
+}
+
+void loopProvisioning() {
+  g_dnsServer.processNextRequest();
+  g_portalServer.handleClient();
+  static uint32_t lastStatusAtMs = 0;
+  if (millis() - lastStatusAtMs >= 5000) {
+    lastStatusAtMs = millis();
+    logPeer(-1, "provisioning AP=" + g_provisioningApSsid +
+                    " ok=" + std::to_string(g_provisioningApOk ? 1 : 0) +
+                    " mode=" + std::to_string(static_cast<int>(WiFi.getMode())) +
+                    " ip=" + std::string(WiFi.softAPIP().toString().c_str()) +
+                    " clients=" + std::to_string(WiFi.softAPgetStationNum()) +
+                    " heap=" + std::to_string(ESP.getFreeHeap()));
+  }
+  if (g_provisioningRebootPending && millis() >= g_provisioningRebootAtMs) {
+    logPeer(-1, "wifi provisioned; rebooting");
+    Serial.flush();
+    delay(100);
+    ESP.restart();
+  }
 }
 
 bool sendFrame(Peer& peer, const std::string& frame);
@@ -966,7 +1189,8 @@ void setupWifi() {
   if (g_wifiSsid.empty()) g_wifiSsid = GATEWAY_WIFI_SSID;
   if (g_wifiPass.empty()) g_wifiPass = GATEWAY_WIFI_PASS;
   if (g_wifiSsid.empty()) {
-    logPeer(-1, "wifi credentials missing; send 'wifi <ssid> <pass>'");
+    logPeer(-1, "wifi credentials missing; starting provisioning portal");
+    startProvisioningPortal();
     return;
   }
   WiFi.mode(WIFI_STA);
@@ -1021,6 +1245,13 @@ void handleSerialConfig() {
         g_prefs.putString(kBaseUrlPrefKey, url.c_str());
         logPeer(-1, "base saved = " + gatewayBaseUrl());
       }
+    } else if (line == "wifi-reset") {
+      g_prefs.remove("wifi_ssid");
+      g_prefs.remove("wifi_pass");
+      logPeer(-1, "wifi credentials cleared; rebooting to provisioning");
+      Serial.flush();
+      delay(200);
+      ESP.restart();
     } else if (line == "status") {
       for (int i = 0; i < kMaxPeers; i++) {
         const Peer& p = g_peers[i];
@@ -1122,13 +1353,21 @@ void tickPeers() {
 
 void setup() {
   Serial.begin(115200);
+  logPeer(-1, "setup start");
   g_prefs.begin("passport", false);
 
   auto cfg = M5.config();
   cfg.clear_display = true;
   M5.begin(cfg);
+  logPeer(-1, "M5 display ready");
   M5.Display.setBrightness(128);
   M5.Display.fillScreen(TFT_BLACK);
+
+  setupWifi();
+  if (g_provisioningActive) {
+    logPeer(-1, "hub entering wifi provisioning mode");
+    return;
+  }
 
   NimBLEDevice::init("Passport-HUB1");
   NimBLEDevice::setMTU(247);
@@ -1146,13 +1385,17 @@ void setup() {
   g_scan->setInterval(45);
   g_scan->setWindow(30);
 
-  setupWifi();
   drawHubState();
   logPeer(-1, std::string("hub ready max_peers=") + std::to_string(kMaxPeers));
 }
 
 void loop() {
   M5.update();
+  if (g_provisioningActive) {
+    loopProvisioning();
+    delay(10);
+    return;
+  }
   handleSerialConfig();
   pollWifiScan();
 
