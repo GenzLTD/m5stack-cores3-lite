@@ -12,6 +12,7 @@
 #include <M5Unified.h>
 #include <Preferences.h>
 #include <WiFi.h>
+#include <WiFiClient.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
@@ -40,6 +41,15 @@ constexpr uint32_t kHelloTimeoutMs = 10000;
 constexpr uint32_t kPingIntervalMs = 10000;
 constexpr uint32_t kWifiWaitMs = 15000;
 constexpr int kMaxPeers = 3;
+
+// --- 后端接入地址 ---
+// 默认走 106 源站的明文 IP 直连。原因：api.szbolent.com 的 ICP 备案未完成，
+// 腾讯云在源站侧对未备案域名的 HTTPS 请求做拦截（经边缘是 302 跳备案提示页，
+// 直连 443 则 TCP 可连但 TLS 握手被掐断），固件若硬编码该域名就永远拿不到数据。
+// 同一台源站的 80 端口明文 HTTP 已实测可用（M5 真实路径返回 200 + 业务 JSON）。
+// 备案通过后用串口 `base https://api.szbolent.com` 切回即可，无需重新烧录。
+constexpr const char* kDefaultBaseUrl = "http://106.52.73.17";
+constexpr const char* kBaseUrlPrefKey = "base_url";
 
 // The hub holds kMaxPeers badge links as BLE central plus one Harmony link as
 // BLE peripheral. NimBLE keeps every role in a single host connection pool
@@ -411,17 +421,37 @@ void sendResult(int index, const GatewayView& view) {
   sendFrame(peer, frame);
 }
 
+// 读取当前的后端接入地址：优先取 NVS 里保存的值（串口 `base <url>` 写入），
+// 没有则用默认的 106 明文直连。末尾斜杠一律去掉，避免拼出 //v1/ 这种双斜杠。
+std::string gatewayBaseUrl() {
+  std::string base = g_prefs.getString(kBaseUrlPrefKey, kDefaultBaseUrl).c_str();
+  if (base.empty()) base = kDefaultBaseUrl;
+  while (!base.empty() && base.back() == '/') base.pop_back();
+  return base;
+}
+
 bool httpGet(const std::string& url, std::string& body, int& code) {
   if (WiFi.status() != WL_CONNECTED) {
     code = -1;
     return false;
   }
-  WiFiClientSecure secure;
-  secure.setInsecure();
   HTTPClient http;
   http.setConnectTimeout(4000);
   http.setTimeout(4000);
-  if (!http.begin(secure, String(url.c_str()))) {
+  // https:// 必须显式给 TLS 客户端，http:// 用明文客户端。
+  // 证书不校验（setInsecure）：设备端没有 CA 链路，源站证书也尚未落地，
+  // 一旦校验就会让每一次请求都失败。
+  const bool useTls = url.rfind("https://", 0) == 0;
+  bool started = false;
+  if (useTls) {
+    WiFiClientSecure secure;
+    secure.setInsecure();
+    started = http.begin(secure, String(url.c_str()));
+  } else {
+    WiFiClient plain;
+    started = http.begin(plain, String(url.c_str()));
+  }
+  if (!started) {
     code = -2;
     return false;
   }
@@ -432,7 +462,7 @@ bool httpGet(const std::string& url, std::string& body, int& code) {
 }
 
 bool fetchViewFrom106(const std::string& shortId, GatewayView& out) {
-  const std::string base = "https://api.szbolent.com";
+  const std::string base = gatewayBaseUrl();
   std::string body;
   int code = 0;
   if (httpGet(base + "/v1/jobfair/passport/view?short_id=" + shortId, body,
@@ -670,6 +700,17 @@ void handleSerialConfig() {
         WiFi.begin(g_wifiSsid.c_str(), g_wifiPass.c_str());
         logPeer(-1, "wifi saved; reconnecting");
       }
+    } else if (line.rfind("base ", 0) == 0) {
+      const std::string url = line.substr(5);
+      if (url.empty()) {
+        logPeer(-1, "base = " + gatewayBaseUrl());
+      } else if (url.rfind("http://", 0) != 0 &&
+                 url.rfind("https://", 0) != 0) {
+        logPeer(-1, "base must start with http:// or https://");
+      } else {
+        g_prefs.putString(kBaseUrlPrefKey, url.c_str());
+        logPeer(-1, "base saved = " + gatewayBaseUrl());
+      }
     } else if (line == "status") {
       for (int i = 0; i < kMaxPeers; i++) {
         const Peer& p = g_peers[i];
@@ -680,6 +721,7 @@ void handleSerialConfig() {
       }
       logPeer(-1, std::string("wifi=") + std::to_string(WiFi.status()) +
                        " heap=" + std::to_string(ESP.getFreeHeap()));
+      logPeer(-1, "base = " + gatewayBaseUrl());
     } else if (line == "refresh") {
       pushViewToAll();
     } else if (line == "pause") {
