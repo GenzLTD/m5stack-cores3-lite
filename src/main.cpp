@@ -464,21 +464,33 @@ bool httpGet(const std::string& url, std::string& body, int& code) {
   // 证书不校验（setInsecure）：设备端没有 CA 链路，源站证书也尚未落地，
   // 一旦校验就会让每一次请求都失败。
   const bool useTls = url.rfind("https://", 0) == 0;
+
+  // ⚠️ 两个 client 必须在**本函数的整个生命周期内**保持存活。
+  // HTTPClient::begin(client, url) 只保存 client 的指针，真正用它是在后面的
+  // http.GET() 里。如果 client 是块内局部变量，出块即析构，HTTPClient 里留下的
+  // 就是悬垂指针 —— 读到的 socket 状态是已释放内存里的垃圾，HTTPClient 于是可能
+  // 跳过 TLS 连接、直接把**明文 HTTP**发到 443，源站 nginx 回
+  // "The plain HTTP request was sent to HTTPS port"（HTTP 400）。
+  // 现场实测正是这样：同一台 PC 用完全相同的请求头打同一地址返回 200，
+  // 而真机返回 400。Arduino 官方例程把 client 放在全局，正是这个原因。
+  WiFiClient plainClient;
+  WiFiClientSecure secureClient;
+
   bool started = false;
   if (useTls) {
-    WiFiClientSecure secure;
-    secure.setInsecure();
-    started = http.begin(secure, String(url.c_str()));
+    secureClient.setInsecure();
+    started = http.begin(secureClient, String(url.c_str()));
   } else {
-    WiFiClient plain;
-    started = http.begin(plain, String(url.c_str()));
+    started = http.begin(plainClient, String(url.c_str()));
   }
   if (!started) {
     code = -2;
     return false;
   }
   code = http.GET();
-  if (code == 200) body = http.getString().c_str();
+  // 失败时也要把响应体取回来：4xx/5xx 的正文往往就是唯一能定位问题的信息
+  // （例如 nginx 的 400 正文会直接说明是不是"明文打到了 HTTPS 端口"）。
+  if (code > 0) body = http.getString().c_str();
   http.end();
   return code == 200;
 }
@@ -490,11 +502,21 @@ bool fetchViewFrom106(const std::string& shortId, GatewayView& out) {
   if (httpGet(base + "/v1/jobfair/passport/view?short_id=" + shortId, body,
               code)) {
     if (parseResultView(body, out)) return true;
+    logPeer(-1, "view parse failed, body=" + body);
+  } else {
+    // 取数失败要留下原因，否则现场只能看到"降级兜底"，看不出是链路、域名还是解析坏了。
+    logPeer(-1, "view fetch failed, code=" + std::to_string(code) +
+                     " url=" + base + "/v1/jobfair/passport/view" +
+                     " body=" + body);
   }
   if (httpGet(base + "/v1/device-link/result?kind=jobfair.checkin&short_id=" +
                    shortId,
               body, code)) {
     if (parseResultView(body, out)) return true;
+    logPeer(-1, "fallback parse failed, body=" + body);
+  } else {
+    logPeer(-1, "fallback fetch failed, code=" + std::to_string(code) +
+                     " body=" + body);
   }
   return false;
 }
@@ -620,6 +642,11 @@ void reportBaseTest() {
   } else {
     logPeer(-1, "base test FAILED code=" + std::to_string(code) +
                      " (negative = transport error, e.g. TLS handshake blocked)");
+    // 4xx/5xx 的正文是最有价值的线索：nginx 的 400 正文会直接写明
+    // "The plain HTTP request was sent to HTTPS port" 之类的原因。
+    if (!body.empty()) {
+      logPeer(-1, "base test body=" + body);
+    }
     logPeer(-1, "if this is https and the domain is not filed yet, the source "
                 "host drops the handshake; try the http:// base or `base <url>`");
   }
