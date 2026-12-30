@@ -43,12 +43,17 @@ constexpr uint32_t kWifiWaitMs = 15000;
 constexpr int kMaxPeers = 3;
 
 // --- 后端接入地址 ---
-// 默认走 106 源站的明文 IP 直连。原因：api.szbolent.com 的 ICP 备案未完成，
-// 腾讯云在源站侧对未备案域名的 HTTPS 请求做拦截（经边缘是 302 跳备案提示页，
-// 直连 443 则 TCP 可连但 TLS 握手被掐断），固件若硬编码该域名就永远拿不到数据。
-// 同一台源站的 80 端口明文 HTTP 已实测可用（M5 真实路径返回 200 + 业务 JSON）。
-// 备案通过后用串口 `base https://api.szbolent.com` 切回即可，无需重新烧录。
-constexpr const char* kDefaultBaseUrl = "http://106.52.73.17";
+// 默认走已备案的生产域名，走 HTTPS。2026-12-30 实测：api.szbolent.com 的 ICP
+// 备案已完成，443 从公网直连返回 200 + 业务 JSON，TLS 1.3 握手正常、证书 CN 与
+// 该域名一致 ⇒ 不再需要明文绕行。
+//
+// 历史（保留供对照）：备案未完成期间，腾讯云在源站 IP 的网络层按 SNI 掐断未备案
+// 域名的 TLS 握手（80 明文却一律放行），所以当时默认退到 http://106.52.73.17。
+// 拦截是**按域名**判定的，不是整台源站被封：同一时刻 api.szbolent.com 放行，
+// 而 szbolent.com / tspace.* 仍被掐。
+//
+// 换场地或换域名时不必重新烧录：串口 `base <url>` 热改并写入 NVS。
+constexpr const char* kDefaultBaseUrl = "https://api.szbolent.com";
 constexpr const char* kBaseUrlPrefKey = "base_url";
 
 // The hub holds kMaxPeers badge links as BLE central plus one Harmony link as
@@ -114,6 +119,8 @@ std::string g_targetAddress;
 bool g_scanResult = false;
 bool g_paused = false;
 bool g_wifiWasConnected = false;
+bool g_wifiScanPending = false;
+uint32_t g_wifiScanStartMs = 0;
 uint32_t g_nextScanAtMs = 0;
 uint32_t g_lastDisplayAtMs = 0;
 
@@ -124,6 +131,21 @@ void logPeer(int index, const std::string& text) {
 std::string addressSuffix(const std::string& address) {
   if (address.size() <= 5) return address;
   return address.substr(address.size() - 5);
+}
+
+// WiFi 状态码的可读名字。Arduino 的 wl_status_t 里 1 是 WL_NO_SSID_AVAIL，
+// 很容易被误读成「已连接」——这里把名字直接打出来，避免现场看错。
+const char* wifiStatusName(wl_status_t status) {
+  switch (status) {
+    case WL_IDLE_STATUS:    return "WL_IDLE_STATUS";
+    case WL_NO_SSID_AVAIL:  return "WL_NO_SSID_AVAIL";
+    case WL_SCAN_COMPLETED: return "WL_SCAN_COMPLETED";
+    case WL_CONNECTED:      return "WL_CONNECTED";
+    case WL_CONNECT_FAILED: return "WL_CONNECT_FAILED";
+    case WL_CONNECTION_LOST:return "WL_CONNECTION_LOST";
+    case WL_DISCONNECTED:   return "WL_DISCONNECTED";
+    default:                return "UNKNOWN";
+  }
 }
 
 bool isSavedPeerAddress(const std::string& address) {
@@ -422,7 +444,7 @@ void sendResult(int index, const GatewayView& view) {
 }
 
 // 读取当前的后端接入地址：优先取 NVS 里保存的值（串口 `base <url>` 写入），
-// 没有则用默认的 106 明文直连。末尾斜杠一律去掉，避免拼出 //v1/ 这种双斜杠。
+// 没有则用默认的已备案生产域名。末尾斜杠一律去掉，避免拼出 //v1/ 这种双斜杠。
 std::string gatewayBaseUrl() {
   std::string base = g_prefs.getString(kBaseUrlPrefKey, kDefaultBaseUrl).c_str();
   if (base.empty()) base = kDefaultBaseUrl;
@@ -486,6 +508,121 @@ GatewayView buildDegradedView(const std::string& shortId) {
   view.lines.push_back("106 view unavailable");
   view.ttlSeconds = 30;
   return view;
+}
+
+// --- 现场诊断 ---
+// 换场地时最费时间的判断是「我连不上，是密码错、SSID 不存在，还是 AP 在 5GHz
+// 而 ESP32-S3 物理上根本扫不到？」。ESP32-S3 的射频只有 2.4 GHz
+// （乐盛数据手册：2412~2484 MHz，IEEE 802.11b/g/n），5 GHz AP 它连扫都扫不到，
+// 于是表现和「SSID 不存在」完全一样：NO_AP_FOUND。
+//
+// 所以这两个命令的价值在于把判断从「猜」变成「看」：
+//   wifi scan   —— 列出本机 2.4 GHz 能看到的 AP；找不到目标 SSID 时给出频段提示
+//   wifi status —— 打印当前连接的 SSID/BSSID/信道/RSSI 与 WiFi 状态码
+//   base test   —— 主动探一次后端，直接告诉操作者链路通不通
+//
+// wifi scan 必须异步：同步扫描会阻塞 2–4 秒，而 handleSerialConfig() 在 loop() 里
+// 同步调用，阻塞会卡住 BLE 主循环，足以让 supervision timeout 掉线。
+// 所以这里只发起扫描，结果在 loop() 里轮询 scanComplete() 时打印。
+//
+// ⚠️ Arduino-ESP32 2.0.x 的扫描 API 语义容易踩坑（WiFiScan.h / WiFiScan.cpp）：
+//   scanNetworks(async=true, ...) 成功发起时返回 WIFI_SCAN_RUNNING(-1)，
+//     既不是 0 也不是网络数。把 <0 当「失败」会把成功发起误判成失败。
+//   scanComplete() 返回 int16_t：WIFI_SCAN_RUNNING(-1)=仍在扫描，
+//     WIFI_SCAN_FAILED(-2)=失败或框架内部超时，>=0=扫描完成且该值就是网络数量。
+//     这个库里**没有** scanCount() 这个 API——网络数直接取 scanComplete() 的返回值。
+void startWifiScan() {
+  if (g_wifiScanPending) {
+    logPeer(-1, "wifi scan already running");
+    return;
+  }
+  const int16_t rc = WiFi.scanNetworks(/*async=*/true, /*show_hidden=*/false);
+  if (rc != WIFI_SCAN_RUNNING) {
+    logPeer(-1, "wifi scan failed to start, rc=" + std::to_string(rc));
+    return;
+  }
+  g_wifiScanPending = true;
+  g_wifiScanStartMs = millis();
+  logPeer(-1, "wifi scan started (2.4 GHz only; 5 GHz APs are invisible to ESP32-S3)");
+}
+
+// 在 loop() 中调用；扫描完成时打印结果。
+void pollWifiScan() {
+  if (!g_wifiScanPending) return;
+  const int16_t rc = WiFi.scanComplete();
+  if (rc == WIFI_SCAN_RUNNING) {
+    // 仍在扫描。框架自身 6 秒（300ms × 20 信道）后会回 WIFI_SCAN_FAILED，
+    // 这里再兜一层 10 秒上限，防止框架侧状态异常时永远挂着。
+    if (millis() - g_wifiScanStartMs > 10000) {
+      g_wifiScanPending = false;
+      WiFi.scanDelete();
+      logPeer(-1, "wifi scan timed out after 10s");
+    }
+    return;
+  }
+  g_wifiScanPending = false;
+  if (rc < 0) {
+    // WIFI_SCAN_FAILED：框架侧失败或内部超时。scanDelete() 在扫描仍在飞行时调用是安全的
+    // ——它把结果指针置空，之后的完成回调会重新分配，_getScanInfoByIndex 也做了 null 检查。
+    WiFi.scanDelete();
+    logPeer(-1, "wifi scan failed, rc=" + std::to_string(rc));
+    return;
+  }
+  const int found = rc;  // scanComplete() 的返回值本身就是扫到的网络数量
+  logPeer(-1, "wifi scan found=" + std::to_string(found));
+  if (found <= 0) {
+    logPeer(-1, "no 2.4 GHz AP in range; check the router's 2.4 GHz radio");
+    WiFi.scanDelete();
+    return;
+  }
+  for (int i = 0; i < found; i++) {
+    logPeer(-1, std::string("ap ") + std::to_string(i) + " ssid=" +
+                     WiFi.SSID(i).c_str() + " rssi=" +
+                     std::to_string(WiFi.RSSI(i)) + " ch=" +
+                     std::to_string(WiFi.channel(i)) +
+                     (WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? " open" : " secured"));
+  }
+  if (!g_wifiSsid.empty()) {
+    bool seen = false;
+    for (int i = 0; i < found; i++) {
+      if (g_wifiSsid == WiFi.SSID(i).c_str()) {
+        seen = true;
+        break;
+      }
+    }
+    if (!seen) {
+      logPeer(-1, "current ssid '" + g_wifiSsid +
+                       "' NOT in the 2.4 GHz scan; either the name is wrong, "
+                       "or it only exists on a 5 GHz radio");
+    }
+  }
+  WiFi.scanDelete();
+}
+
+void reportWifiStatus() {
+  const wl_status_t st = WiFi.status();
+  logPeer(-1, std::string("wifi status=") + std::to_string(static_cast<int>(st)) +
+                   " (" + wifiStatusName(st) + ")");
+  logPeer(-1, "wifi ssid=" + (g_wifiSsid.empty() ? "<unset>" : g_wifiSsid) +
+                   " ip=" + WiFi.localIP().toString().c_str() +
+                   " rssi=" + std::to_string(WiFi.RSSI()));
+}
+
+// 主动探一次后端，把「固件配好了吗」变成一个能看见的结果，而不是靠工牌屏显猜。
+void reportBaseTest() {
+  const std::string base = gatewayBaseUrl();
+  logPeer(-1, "base test url=" + base);
+  std::string body;
+  int code = 0;
+  const bool ok = httpGet(base + "/healthz", body, code);
+  if (ok) {
+    logPeer(-1, "base test OK code=" + std::to_string(code) + " body=" + body);
+  } else {
+    logPeer(-1, "base test FAILED code=" + std::to_string(code) +
+                     " (negative = transport error, e.g. TLS handshake blocked)");
+    logPeer(-1, "if this is https and the domain is not filed yet, the source "
+                "host drops the handshake; try the http:// base or `base <url>`");
+  }
 }
 
 void pushViewForPeer(int index) {
@@ -688,22 +825,35 @@ void handleSerialConfig() {
       continue;
     }
     if (line.rfind("wifi ", 0) == 0) {
-      const size_t split = line.find(' ', 5);
-      if (split != std::string::npos) {
-        const std::string ssid = line.substr(5, split - 5);
-        const std::string pass = line.substr(split + 1);
-        g_prefs.putString("wifi_ssid", ssid.c_str());
-        g_prefs.putString("wifi_pass", pass.c_str());
-        g_wifiSsid = ssid;
-        g_wifiPass = pass;
-        WiFi.disconnect();
-        WiFi.begin(g_wifiSsid.c_str(), g_wifiPass.c_str());
-        logPeer(-1, "wifi saved; reconnecting");
+      const std::string sub = line.substr(5);
+      if (sub == "scan") {
+        startWifiScan();
+      } else if (sub == "status") {
+        reportWifiStatus();
+      } else {
+        const size_t split = sub.find(' ');
+        if (split != std::string::npos) {
+          const std::string ssid = sub.substr(0, split);
+          const std::string pass = sub.substr(split + 1);
+          g_prefs.putString("wifi_ssid", ssid.c_str());
+          g_prefs.putString("wifi_pass", pass.c_str());
+          g_wifiSsid = ssid;
+          g_wifiPass = pass;
+          WiFi.disconnect();
+          WiFi.begin(g_wifiSsid.c_str(), g_wifiPass.c_str());
+          logPeer(-1, "wifi saved; reconnecting");
+        } else {
+          logPeer(-1, "wifi usage: wifi <ssid> <pass> | wifi scan | wifi status");
+        }
       }
+    } else if (line == "base") {
+      logPeer(-1, "base = " + gatewayBaseUrl());
     } else if (line.rfind("base ", 0) == 0) {
       const std::string url = line.substr(5);
       if (url.empty()) {
         logPeer(-1, "base = " + gatewayBaseUrl());
+      } else if (url == "test") {
+        reportBaseTest();
       } else if (url.rfind("http://", 0) != 0 &&
                  url.rfind("https://", 0) != 0) {
         logPeer(-1, "base must start with http:// or https://");
@@ -824,6 +974,7 @@ void setup() {
 void loop() {
   M5.update();
   handleSerialConfig();
+  pollWifiScan();
 
   const bool wifiNow = WiFi.status() == WL_CONNECTED;
   if (wifiNow != g_wifiWasConnected) {
@@ -876,7 +1027,7 @@ void loop() {
     g_lastDisplayAtMs = millis();
     logPeer(-1, std::string("status peers=") +
                      std::to_string(connectedPeerCount()) +
-                     " wifi=" + std::to_string(WiFi.status()) +
+                     " wifi=" + wifiStatusName(WiFi.status()) +
                      " heap=" + std::to_string(ESP.getFreeHeap()));
     drawHubState();
   }
