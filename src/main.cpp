@@ -128,6 +128,29 @@ std::string g_wifiPass;
 std::mutex g_pendingMutex;
 std::deque<std::string> g_pendingTargets;
 constexpr size_t kMaxPendingTargets = 16;
+
+// 取数失败后的退避窗口。取数是阻塞的（DNS 解析失败一次 7 秒），
+// 不退避的话多块牌各刷一次就能把 BLE 主循环卡掉十几秒，
+// 牌侧 keepalive 随之断档。
+uint32_t g_lastFetchFailMs = 0;
+constexpr uint32_t kFetchFailBackoffMs = 15000;
+
+// 连续传输层失败（DNS 解析不到 / TCP 连不上）到多少就重建 WiFi 租约。
+// 实测：设备会卡在「DNS 一直解析失败」的状态里长达半小时，
+// 期间后端明明是好的、PC 也能通，只有重新走 DHCP（WiFi.reconnect）
+// 才能解开，现场只能靠人工重启 —— 这里做成自愈。
+uint32_t g_consecutiveTransportFails = 0;
+constexpr uint32_t kWifiRepairAfterFails = 3;
+bool g_wifiRepairRequested = false;
+
+// 从 URL 里取主机名（不含端口/路径）。
+std::string urlHost(const std::string& url) {
+  const size_t scheme = url.find("://");
+  if (scheme == std::string::npos) return "";
+  const size_t start = scheme + 3;
+  const size_t end = url.find_first_of("/:?#", start);
+  return url.substr(start, (end == std::string::npos ? url.size() : end) - start);
+}
 bool g_paused = false;
 bool g_wifiWasConnected = false;
 bool g_wifiScanPending = false;
@@ -501,6 +524,33 @@ bool httpGet(const std::string& url, std::string& body, int& code) {
     code = -1;
     return false;
   }
+
+  // 先把主机名解析出来。解析不了 = 设备侧 DNS/ARP 状态坏了，
+  // 实测这种状态会把设备卡住半小时（后端明明是好的、PC 也能通），
+  // 只有重新走 DHCP 才能解开；解析得了却连不上则是别的原因，
+  // 重建租约没用，别把 WiFi 折腾坏。
+  const std::string host = urlHost(url);
+  bool hostIsIpLiteral = !host.empty();
+  for (char c : host) {
+    if (c != '.' && (c < '0' || c > '9')) {
+      hostIsIpLiteral = false;
+      break;
+    }
+  }
+  if (!hostIsIpLiteral && !host.empty()) {
+    IPAddress resolved;
+    if (WiFi.hostByName(host.c_str(), resolved) != 0) {
+      logPeer(-1, "dns resolve failed host=" + host);
+      code = -1;
+      g_consecutiveTransportFails++;
+      if (g_consecutiveTransportFails >= kWifiRepairAfterFails) {
+        g_consecutiveTransportFails = 0;
+        g_wifiRepairRequested = true;
+      }
+      return false;
+    }
+  }
+
   HTTPClient http;
   http.setConnectTimeout(4000);
   http.setTimeout(4000);
@@ -532,6 +582,8 @@ bool httpGet(const std::string& url, std::string& body, int& code) {
     return false;
   }
   code = http.GET();
+  // 解析是好的，失败发生在 TCP/TLS —— 不是租约的问题，不重建 WiFi。
+  g_consecutiveTransportFails = 0;
   // 失败时也要把响应体取回来：4xx/5xx 的正文往往就是唯一能定位问题的信息
   // （例如 nginx 的 400 正文会直接说明是不是"明文打到了 HTTPS 端口"）。
   if (code > 0) body = http.getString().c_str();
@@ -552,6 +604,12 @@ bool fetchViewFrom106(const std::string& shortId, GatewayView& out) {
     logPeer(-1, "view fetch failed, code=" + std::to_string(code) +
                      " url=" + base + "/v1/jobfair/passport/view" +
                      " body=" + body);
+    // code < 0 是**传输层**失败（DNS 解析不到 / TCP 连不上 / TLS 握手失败）。
+    // fallback 走的是同一个 host，这种失败再试一次只会把阻塞时间翻倍
+    // （实测 DNS 解析失败一次要把主循环卡住 7 秒），而主循环被卡住
+    // 就意味着牌侧 keepalive 断档 —— 刚修好的 pong 也就白修了。
+    // 只有 HTTP 层错误（4xx/5xx，主机是通的）才值得再试 fallback。
+    if (code < 0) return false;
   }
   if (httpGet(base + "/v1/device-link/result?kind=jobfair.checkin&short_id=" +
                    shortId,
@@ -706,8 +764,19 @@ void pushViewForPeer(int index) {
     return;
   }
   GatewayView view;
-  if (!fetchViewFrom106(peer.shortId, view)) {
+  // 退路熔断：后端刚失败过就先别再连着卡。
+  // DNS 解析失败一次要把 BLE 主循环卡住 7 秒，多块牌各刷一次就是十几秒 ——
+  // 牌侧 keepalive 会因此断档。退避窗口内直接走降级视图，等窗口过去再试。
+  const bool inBackoff =
+      g_lastFetchFailMs != 0 &&
+      (millis() - g_lastFetchFailMs) < kFetchFailBackoffMs;
+  if (inBackoff) {
     view = buildDegradedView(peer.shortId);
+  } else if (!fetchViewFrom106(peer.shortId, view)) {
+    g_lastFetchFailMs = millis();
+    view = buildDegradedView(peer.shortId);
+  } else {
+    g_lastFetchFailMs = 0;
   }
   sendResult(index, view);
   peer.resultUntilMs = millis() + view.ttlSeconds * 1000;
@@ -993,6 +1062,10 @@ void handleSerialConfig() {
 }
 
 void tickPeers() {
+  // 本轮要刷新的 peer（最多一块）。取数是阻塞的，DNS 失败一次要 7 秒；
+  // 多块牌在同一轮里各取一次，主循环就被卡住十几秒，牌侧 keepalive 断档。
+  // 所以先把所有 peer 的 ping 发完，再只给一块牌取数。
+  int refreshIndex = -1;
   for (int i = 0; i < kMaxPeers; i++) {
     Peer& peer = g_peers[i];
     if (peer.state == PeerState::kFree) continue;
@@ -1033,11 +1106,15 @@ void tickPeers() {
       if (millis() - peer.lastPingAtMs >= kPingIntervalMs) {
         sendPing(i);
       }
-      if (peer.nextRefreshAtMs != 0 && millis() >= peer.nextRefreshAtMs) {
-        peer.nextRefreshAtMs = 0;
-        pushViewForPeer(i);
+      if (refreshIndex < 0 && peer.nextRefreshAtMs != 0 &&
+          millis() >= peer.nextRefreshAtMs) {
+        refreshIndex = i;
       }
     }
+  }
+  if (refreshIndex >= 0) {
+    g_peers[refreshIndex].nextRefreshAtMs = 0;
+    pushViewForPeer(refreshIndex);
   }
 }
 
@@ -1078,6 +1155,14 @@ void loop() {
   M5.update();
   handleSerialConfig();
   pollWifiScan();
+
+  // WiFi 自愈：连续多次 DNS 解析失败说明租约/ARP 状态坏了，
+  // 重新走一次 DHCP。这件事之前只能靠人工重启才能解开。
+  if (g_wifiRepairRequested) {
+    g_wifiRepairRequested = false;
+    logPeer(-1, "wifi repair: reconnect after repeated dns failures");
+    WiFi.reconnect();
+  }
 
   const bool wifiNow = WiFi.status() == WL_CONNECTED;
   if (wifiNow != g_wifiWasConnected) {
