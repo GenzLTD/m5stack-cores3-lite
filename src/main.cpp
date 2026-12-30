@@ -21,6 +21,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -115,8 +116,18 @@ uint16_t g_harmonyMtu = 23;
 uint32_t g_harmonyMsgSeq = 0;
 std::string g_wifiSsid;
 std::string g_wifiPass;
-std::string g_targetAddress;
-bool g_scanResult = false;
+// 待连接的候选队列。
+//
+// 为什么不能只留一个「最后命中」的单槽变量：
+//   1) NimBLE 的扫描回放顺序由地址决定，同一轮扫描里先来后到不可控，
+//      单槽变量会被后到的候选直接覆盖掉，先到的候选丢失。
+//   2) 后到的候选通常正是**已经连着**的那块牌 —— 它在持续广播、报文最多 ——
+//      于是新上电的牌永远被覆盖，永远排不上队。
+// 现场表现：hub 只能认领先上电的那几块牌，后上电的牌怎么都连不上。
+// 队列 + 去重 + loop 里逐个出队，才能保证每块牌都有机会被认领。
+std::mutex g_pendingMutex;
+std::deque<std::string> g_pendingTargets;
+constexpr size_t kMaxPendingTargets = 16;
 bool g_paused = false;
 bool g_wifiWasConnected = false;
 bool g_wifiScanPending = false;
@@ -156,6 +167,39 @@ bool isSavedPeerAddress(const std::string& address) {
     }
   }
   return false;
+}
+
+// 扫描回调跑在 NimBLE 主机任务上，loop 跑在 Arduino 任务上，
+// 两个任务并发访问队列 —— 读写必须加锁。
+void enqueueTarget(const std::string& address) {
+  if (address.empty()) return;
+  std::lock_guard<std::mutex> lock(g_pendingMutex);
+  for (const std::string& item : g_pendingTargets) {
+    if (item == address) return;  // 已经在队列里，去重
+  }
+  if (g_pendingTargets.size() >= kMaxPendingTargets) {
+    g_pendingTargets.pop_front();
+  }
+  g_pendingTargets.push_back(address);
+}
+
+bool takeTarget(std::string& out) {
+  std::lock_guard<std::mutex> lock(g_pendingMutex);
+  if (g_pendingTargets.empty()) return false;
+  out = g_pendingTargets.front();
+  g_pendingTargets.pop_front();
+  return true;
+}
+
+int pendingTargetCount() {
+  std::lock_guard<std::mutex> lock(g_pendingMutex);
+  return static_cast<int>(g_pendingTargets.size());
+}
+
+std::vector<std::string> pendingTargetsSnapshot() {
+  std::lock_guard<std::mutex> lock(g_pendingMutex);
+  return std::vector<std::string>(g_pendingTargets.begin(),
+                                  g_pendingTargets.end());
 }
 
 int activeCount(PeerState state) {
@@ -708,6 +752,26 @@ void handleFrame(int index, const std::string& frame) {
     logPeer(index, std::string("result_ack shown=") + (shown ? "1" : "0"));
   } else if (std::strcmp(type, "pong") == 0) {
     logPeer(index, "pong");
+  } else if (std::strcmp(type, "ping") == 0) {
+    // 牌侧 keepalive：每 DL_PING_INTERVAL_MS(10s) 主动发一次 ping，
+    // **只有收到 pong 才会把 ping_missed 清零**；累到 DL_PING_MISS_LIMIT(3)
+    // 之后，下一次 tick 就判 FAULT，牌随即主动 terminate 连接
+    // （ble_gap_terminate，hci_reason=19），日志是 "session requested disconnect"。
+    //
+    // 这里漏掉这个分支的后果是**每 4 个 tick 必然断链一次**：
+    // 10s(tick1,missed=1) → 20s(missed=2) → 30s(missed=3) → 40s(FAULT 断链)。
+    // 实测：牌在 131747ms 连接、171856ms 主动断开，间隔 40109ms，与模型吻合。
+    // 注意：这个 ping 分支此前只存在于 Harmony 通道，牌通道漏了。
+    const char* replyTo = doc["m"] | "";
+    JsonDocument pong;
+    pong["v"] = 1;
+    pong["t"] = "pong";
+    pong["m"] = replyTo;
+    pong["d"].to<JsonObject>();
+    std::string out;
+    serializeJson(pong, out);
+    sendFrame(peer, out);
+    logPeer(index, "pong -> " + std::string(replyTo));
   } else if (std::strcmp(type, "err") == 0) {
     const std::string code = doc["d"]["code"] | "";
     logPeer(index, "peer err: " + code);
@@ -757,9 +821,9 @@ class ScanCallbacks : public NimBLEAdvertisedDeviceCallbacks {
     if (name.rfind("Passport-", 0) != 0) return;
     logPeer(-1, "scan candidate name=" + name + " addr=" + address);
     if (isSavedPeerAddress(address)) return;
-    g_targetAddress = address;
-    g_scanResult = true;
-    if (g_scan != nullptr) g_scan->stop();
+    // 入队，不再用单槽变量覆盖。这里也**不**立刻停扫描：
+    // 停掉就只会收到第一个候选，一轮扫描里其余的牌全都丢了。
+    enqueueTarget(address);
   }
 };
 
@@ -896,9 +960,21 @@ void handleSerialConfig() {
                        std::to_string(static_cast<int>(p.state)) +
                        " short=" + p.shortId + " info=" + p.lastInfo);
       }
-      logPeer(-1, std::string("wifi=") + std::to_string(WiFi.status()) +
+      logPeer(-1, "peers=" + std::to_string(connectedPeerCount()) + "/" +
+                       std::to_string(kMaxPeers));
+      // wifi 打可读状态名，别再打裸数字：wl_status_t 里 1 是 WL_NO_SSID_AVAIL，
+      // 很容易被误读成「已连接」。
+      logPeer(-1, std::string("wifi=") + wifiStatusName(WiFi.status()) +
+                       " pending=" + std::to_string(pendingTargetCount()) +
                        " heap=" + std::to_string(ESP.getFreeHeap()));
       logPeer(-1, "base = " + gatewayBaseUrl());
+    } else if (line == "targets") {
+      // 现场诊断用：新上电的牌如果一直没被认领，先看它有没有进候选队列。
+      const std::vector<std::string> items = pendingTargetsSnapshot();
+      logPeer(-1, "pending=" + std::to_string(items.size()));
+      for (size_t i = 0; i < items.size(); i++) {
+        logPeer(-1, "  q" + std::to_string(i) + " " + items[i]);
+      }
     } else if (line == "refresh") {
       pushViewToAll();
     } else if (line == "pause") {
@@ -1031,22 +1107,24 @@ void loop() {
     g_harmonyFramer.poll(millis());
   }
 
-  if (!g_paused && findFreePeer() >= 0 && !g_scanResult &&
-      millis() >= g_nextScanAtMs) {
-    g_targetAddress.clear();
-    g_scanResult = false;
+  // 扫描 / 认领调度。
+  // 旧实现只有一个「最后命中」的单槽变量，而且在轮询结果之前就把槽清空：
+  // 后到的候选会覆盖先到的候选，最后只剩一条 —— 而那条通常还是已经连着的牌，
+  // 新上电的牌于是永远排不上队。现在改成：扫描回调只负责入队，
+  // loop 每次取一个候选去连。
+  if (!g_paused && findFreePeer() >= 0 && millis() >= g_nextScanAtMs) {
+    g_nextScanAtMs = millis() + 200;
+    std::string address;
+    while (takeTarget(address)) {
+      if (isSavedPeerAddress(address)) continue;  // 已经连上了，丢掉即可
+      // 建链前先停扫描，避免扫描与连接同时占用射频资源。
+      if (g_scan != nullptr && g_scan->isScanning()) g_scan->stop();
+      logPeer(-1, "claim target addr=" + address);
+      startPeerConnection(address);
+      break;  // 一次只连一个：连接过程是阻塞的
+    }
     if (g_scan != nullptr && !g_scan->isScanning()) {
       g_scan->start(2, false);
-    }
-    if (g_scanResult && !g_targetAddress.empty()) {
-      const std::string address = g_targetAddress;
-      g_targetAddress.clear();
-      g_scanResult = false;
-      if (!isSavedPeerAddress(address)) {
-        startPeerConnection(address);
-      }
-    } else {
-      g_nextScanAtMs = millis() + 200;
     }
   }
 
