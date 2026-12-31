@@ -1,0 +1,134 @@
+{
+  "contract": "device-link-v1",
+  "version": 1,
+  "note": "三仓共用测试向量。frames[].raw 为待发送字节（含结尾 \\n），fragmentations[].size 为单次 write 长度。实现必须得到 identical reassembly 与相同的 err.code。",
+  "frames": [
+    {
+      "id": "hello_basic",
+      "raw": "{\"v\":1,\"t\":\"hello\",\"m\":\"a1b2c3d4\",\"d\":{\"proto\":[1],\"client\":\"imartos/0.1.0\"}}\n"
+    },
+    {
+      "id": "hello_ack_configured",
+      "raw": "{\"v\":1,\"t\":\"hello_ack\",\"m\":\"a1b2c3d4\",\"d\":{\"proto\":[1],\"fw\":\"passport-pilot/6de97c3\",\"short_id\":\"defc\",\"entry_url\":\"https://api.szbolent.com/j/9f3c2a71-5b8e-4d60-9a12-7e4f1c8b3d05?short_id=defc\",\"screen\":{\"w\":240,\"h\":320},\"keys\":3,\"psram\":false}}\n"
+    },
+    {
+      "id": "hello_ack_unconfigured",
+      "raw": "{\"v\":1,\"t\":\"hello_ack\",\"m\":\"a1b2c3d4\",\"d\":{\"proto\":[1],\"fw\":\"passport-pilot/6de97c3\",\"short_id\":\"defc\",\"entry_url\":\"\",\"screen\":{\"w\":240,\"h\":320},\"keys\":3,\"psram\":false}}\n"
+    },
+    {
+      "id": "result_show_codecare",
+      "raw": "{\"v\":1,\"t\":\"result_show\",\"m\":\"e5f60718\",\"d\":{\"kind\":\"jobfair.checkin\",\"status\":\"ok\",\"headline\":\"签到成功\",\"lines\":[\"09:42 入场\",\"今日 3 个匹配岗位\"],\"ttl_s\":120}}\n"
+    },
+    {
+      "id": "result_ack_false",
+      "raw": "{\"v\":1,\"t\":\"result_ack\",\"m\":\"e5f60718\",\"d\":{\"shown\":false}}\n"
+    },
+    {
+      "id": "ping",
+      "raw": "{\"v\":1,\"t\":\"ping\",\"m\":\"00000001\",\"d\":{}}\n"
+    },
+    {
+      "id": "challenge_bind",
+      "raw": "{\"v\":1,\"t\":\"challenge\",\"m\":\"1a2b3c4d\",\"d\":{\"nonce\":\"00112233445566778899aabbccddeeff\",\"ctx\":\"bind\"}}\n"
+    }
+  ],
+  "reassembly_cases": [
+    {
+      "id": "single_write",
+      "frame": "hello_basic",
+      "writes": [9999],
+      "expect": { "frames": 1, "t": "hello", "m": "a1b2c3d4" }
+    },
+    {
+      "id": "twenty_byte_chunks",
+      "frame": "result_show_codecare",
+      "writes": [20],
+      "expect": { "frames": 1, "t": "result_show", "identical_json": true }
+    },
+    {
+      "id": "utf8_split_across_writes",
+      "frame": "result_show_codecare",
+      "writes": [20],
+      "expect": { "frames": 1, "no_replacement_char": true, "headline": "签到成功" }
+    },
+    {
+      "id": "two_frames_one_write",
+      "raw": "{\"v\":1,\"t\":\"ping\",\"m\":\"00000001\",\"d\":{}}\n{\"v\":1,\"t\":\"ping\",\"m\":\"00000002\",\"d\":{}}\n",
+      "writes": [9999],
+      "expect": { "frames": 2 }
+    }
+  ],
+  "error_cases": [
+    {
+      "id": "frame_too_large",
+      "raw_prefix": "{\"v\":1,\"t\":\"result_show\",\"m\":\"deadbeef\",\"d\":{\"kind\":\"jobfair.checkin\",\"status\":\"ok\",\"headline\":\"签到成功\",\"lines\":[\"09:42 入场\",\"今日 3 个匹配岗位\"],\"ttl_s\":120,\"pad\":\"",
+      "raw_padding_bytes": 1025,
+      "expect": { "code": "FRAME_TOO_LARGE", "buffer_cleared": true }
+    },
+    {
+      "id": "unknown_type",
+      "raw": "{\"v\":1,\"t\":\"nope\",\"m\":\"00000003\",\"d\":{}}\n",
+      "expect": { "code": "UNKNOWN_TYPE", "disconnect": false }
+    },
+    {
+      "id": "not_ready_before_hello",
+      "raw": "{\"v\":1,\"t\":\"result_show\",\"m\":\"00000004\",\"d\":{\"kind\":\"jobfair.checkin\",\"status\":\"ok\",\"headline\":\"x\",\"lines\":[],\"ttl_s\":60}}\n",
+      "expect": { "code": "NOT_READY" }
+    },
+    {
+      "id": "proto_unsupported",
+      "raw": "{\"v\":1,\"t\":\"hello\",\"m\":\"00000005\",\"d\":{\"proto\":[2],\"client\":\"imartos/0.1.0\"}}\n",
+      "expect": { "code": "PROTO_UNSUPPORTED", "disconnect": true }
+    },
+    {
+      "id": "bad_json",
+      "raw": "{not json}\n",
+      "expect": { "code": "BAD_JSON" }
+    }
+  ],
+  "timing": {
+    "partial_frame_timeout_ms": 2000,
+    "hello_timeout_ms": 10000,
+    "ping_interval_ms": 10000,
+    "ping_miss_limit": 3,
+    "advertising_window_ms": 60000
+  },
+  "limits": {
+    "max_frame_bytes": 1024,
+    "min_mtu": 64,
+    "headline_max_chars": 24,
+    "line_max_chars": 20,
+    "max_lines": 3,
+    "ttl_s_range": [30, 600]
+  },
+  "privacy": {
+    "forbidden_substrings_in_any_frame": ["token", "Bearer", "password"],
+    "device_persisted_keys": ["short_id", "entry_url", "fw"],
+    "ntag_allows": ["entry_url", "short_id"],
+    "ntag_forbids": ["token", "resume", "school", "major", "gender", "grade", "portrait"]
+  },
+  "identity_vectors": {
+    "note": "设备凭证（ADR 0017 D3）：ECDSA P-256 + SHA-256，DER 签名，RFC6979 确定性 k。使用 RFC 6979 A.2.5 的 P-256 测试私钥，签名跨实现可复现。该私钥仅用于测试，非机密。",
+    "algo": "ecdsa-p256-sha256",
+    "privkey_test_hex": "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721",
+    "pubkey_uncompressed_hex": "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
+    "digest_rule": "sha256(preimage) ; preimage = ASCII 'dlink-auth-v1\\n' + nonce_hex_lower + '\\n' + ctx",
+    "sign_rule": "sig = ECDSA-P256-SHA256(digest)，DER 编码，RFC6979 确定性 k",
+    "cases": [
+      {
+        "id": "rfc6979_sample",
+        "preimage_ascii": "sample",
+        "digest_hex": "af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf",
+        "expected_der_hex": "3046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"
+      },
+      {
+        "id": "protocol_bind",
+        "nonce_hex": "00112233445566778899aabbccddeeff",
+        "ctx": "bind",
+        "preimage_ascii": "dlink-auth-v1\n00112233445566778899aabbccddeeff\nbind",
+        "digest_hex": "6aa335cb681f0b847b4ddcc504fce864e0031edfb8378d34a0e4ce696a19b656",
+        "expected_der_hex": "3045022100b56d9ace7efe8cd140a2145b573f86fc250c4b651dc491019ee130af034cbe290220528fc58dcad25a0737c0c7595346746671affaa76fecea62719ac0972717fb73"
+      }
+    ]
+  }
+}
