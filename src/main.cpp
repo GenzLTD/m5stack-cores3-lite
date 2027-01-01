@@ -59,6 +59,8 @@ constexpr int kMaxPeers = 3;
 // 换场地或换域名时不必重新烧录：串口 `base <url>` 热改并写入 NVS。
 constexpr const char* kDefaultBaseUrl = "https://api.szbolent.com";
 constexpr const char* kBaseUrlPrefKey = "base_url";
+constexpr const char* kEventIdPrefKey = "event_id";
+constexpr uint32_t kBoothCacheTtlMs = 60000;
 
 // The hub holds kMaxPeers badge links as BLE central plus one Harmony link as
 // BLE peripheral. NimBLE keeps every role in a single host connection pool
@@ -119,6 +121,12 @@ uint16_t g_harmonyMtu = 23;
 uint32_t g_harmonyMsgSeq = 0;
 std::string g_wifiSsid;
 std::string g_wifiPass;
+std::string g_eventId;
+GatewayView g_boothCache;
+uint32_t g_boothCacheAtMs = 0;
+bool g_boothCacheValid = false;
+size_t g_boothCacheInputBytes = 0;
+size_t g_boothCacheInputCount = 0;
 // 待连接的候选队列。
 //
 // 为什么不能只留一个「最后命中」的单槽变量：
@@ -846,6 +854,35 @@ bool fetchViewFrom106(const std::string& shortId, GatewayView& out) {
   return false;
 }
 
+bool fetchBoothsViewFrom106(const std::string& eventId, GatewayView& out,
+                            size_t& inputBytes, size_t& inputCount) {
+  const std::string base = gatewayBaseUrl();
+  const std::string url = base + "/v1/jobfair/events/" + eventId + "/booths";
+  std::string body;
+  int code = 0;
+  if (!httpGet(url, body, code)) {
+    logPeer(-1, "booths fetch failed, code=" + std::to_string(code) +
+                     " url=" + url + " body=" + body);
+    return false;
+  }
+  size_t selected = 0;
+  if (!parseBoothsView(body, out, &inputCount, &selected)) {
+    logPeer(-1, "booths parse/select failed, body=" + body);
+    return false;
+  }
+  inputBytes = body.size();
+  std::string display;
+  for (size_t i = 0; i < out.lines.size(); i++) {
+    if (i > 0) display += " | ";
+    display += out.lines[i];
+  }
+  logPeer(-1, "booth-select served_by=hub input_bytes=" +
+                   std::to_string(inputBytes) + " input_booths=" +
+                   std::to_string(inputCount) + " output_lines=" +
+                   std::to_string(selected) + " cache=miss lines=" + display);
+  return true;
+}
+
 GatewayView buildDegradedView(const std::string& shortId) {
   GatewayView view;
   view.kind = "jobfair.checkin";
@@ -993,7 +1030,39 @@ void pushViewForPeer(int index) {
   const bool inBackoff =
       g_lastFetchFailMs != 0 &&
       (millis() - g_lastFetchFailMs) < kFetchFailBackoffMs;
-  if (inBackoff) {
+  if (!g_eventId.empty()) {
+    const bool cacheHit = g_boothCacheValid &&
+                          (millis() - g_boothCacheAtMs) < kBoothCacheTtlMs;
+    if (cacheHit) {
+      view = g_boothCache;
+      std::string display;
+      for (size_t i = 0; i < view.lines.size(); i++) {
+        if (i > 0) display += " | ";
+        display += view.lines[i];
+      }
+      logPeer(-1, "booth-select served_by=hub input_bytes=" +
+                       std::to_string(g_boothCacheInputBytes) +
+                       " input_booths=" + std::to_string(g_boothCacheInputCount) +
+                       " output_lines=" + std::to_string(view.lines.size()) +
+                       " cache=hit lines=" + display);
+    } else if (inBackoff) {
+      view = buildDegradedView(peer.shortId);
+    } else {
+      size_t inputBytes = 0;
+      size_t inputCount = 0;
+      if (fetchBoothsViewFrom106(g_eventId, view, inputBytes, inputCount)) {
+        g_boothCache = view;
+        g_boothCacheAtMs = millis();
+        g_boothCacheValid = true;
+        g_boothCacheInputBytes = inputBytes;
+        g_boothCacheInputCount = inputCount;
+        g_lastFetchFailMs = 0;
+      } else {
+        g_lastFetchFailMs = millis();
+        view = buildDegradedView(peer.shortId);
+      }
+    }
+  } else if (inBackoff) {
     view = buildDegradedView(peer.shortId);
   } else if (!fetchViewFrom106(peer.shortId, view)) {
     g_lastFetchFailMs = millis();
@@ -1230,6 +1299,27 @@ void handleSerialConfig() {
           logPeer(-1, "wifi usage: wifi <ssid> <pass> | wifi scan | wifi status");
         }
       }
+    } else if (line == "event") {
+      logPeer(-1, "event = " + (g_eventId.empty() ? "<unset>" : g_eventId));
+    } else if (line.rfind("event ", 0) == 0) {
+      std::string id = line.substr(6);
+      while (!id.empty() && id.front() == ' ') id.erase(id.begin());
+      bool valid = !id.empty() && id.size() <= 64;
+      for (char c : id) {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-')) {
+          valid = false;
+          break;
+        }
+      }
+      if (!valid) {
+        logPeer(-1, "event usage: event <event_id> (alnum and '-', <=64)");
+      } else {
+        g_eventId = id;
+        g_prefs.putString(kEventIdPrefKey, g_eventId.c_str());
+        g_boothCacheValid = false;
+        logPeer(-1, "event saved = " + g_eventId);
+      }
     } else if (line == "base") {
       logPeer(-1, "base = " + gatewayBaseUrl());
     } else if (line.rfind("base ", 0) == 0) {
@@ -1268,6 +1358,7 @@ void handleSerialConfig() {
                        " pending=" + std::to_string(pendingTargetCount()) +
                        " heap=" + std::to_string(ESP.getFreeHeap()));
       logPeer(-1, "base = " + gatewayBaseUrl());
+      logPeer(-1, "event = " + (g_eventId.empty() ? "<unset>" : g_eventId));
     } else if (line == "targets") {
       // 现场诊断用：新上电的牌如果一直没被认领，先看它有没有进候选队列。
       const std::vector<std::string> items = pendingTargetsSnapshot();
@@ -1276,6 +1367,7 @@ void handleSerialConfig() {
         logPeer(-1, "  q" + std::to_string(i) + " " + items[i]);
       }
     } else if (line == "refresh") {
+      g_boothCacheValid = false;
       pushViewToAll();
     } else if (line == "pause") {
       g_paused = true;
@@ -1355,6 +1447,7 @@ void setup() {
   Serial.begin(115200);
   logPeer(-1, "setup start");
   g_prefs.begin("passport", false);
+  g_eventId = g_prefs.getString(kEventIdPrefKey, "").c_str();
 
   auto cfg = M5.config();
   cfg.clear_display = true;

@@ -26,4 +26,14 @@ struct GatewayView {
 // valid JSON, or when kind, status or headline is missing.
 bool parseResultView(const std::string& body, GatewayView& out);
 
+// Parses a 106 GET /v1/jobfair/events/<event_id>/booths body and selects up
+// to three display lines on the hub. This is the measurable hub-side
+// selection/assembly step (three-layer contract §2.2): 106 only returns the
+// factual booth list; the hub skips empty/long entries and enforces the
+// result_show display budget (headline <=24, lines <=3 x 20 UTF-8 chars).
+// Returns false when the body is invalid or no booth row is displayable.
+bool parseBoothsView(const std::string& body, GatewayView& out,
+                     size_t* inputCount = nullptr,
+                     size_t* selectedCount = nullptr);
+
 }

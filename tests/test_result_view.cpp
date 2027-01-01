@@ -128,6 +128,65 @@ void testClearsLinesBetweenCalls() {
   CHECK(view.lines.empty());
 }
 
+void testBoothsViewSelectsUpToThreeAndSkipsBadRows() {
+  const std::string body =
+      "{\"event_id\":\"sim\",\"event_name\":\"Expo\",\"event_status\":\"open\","
+      "\"count\":6,\"booths\":["
+      "{\"booth_no\":\"A01\",\"short_name\":\"\xE5\x8D\x8E\xE4\xB8\xBA\"},"
+      "{\"booth_no\":\"A02\",\"short_name\":\"\"},"
+      "{\"booth_no\":\"A03\",\"short_name\":\"01234567890123456789\"},"
+      "{\"booth_no\":\"A04\",\"short_name\":\"Acme\"},"
+      "{\"booth_no\":\"A05\",\"short_name\":\"Beta\"},"
+      "{\"booth_no\":\"A06\",\"short_name\":\"Gamma\"}]}";
+  passport::GatewayView view;
+  size_t in = 0;
+  size_t sel = 0;
+  const bool ok = passport::parseBoothsView(body, view, &in, &sel);
+  CHECK(ok);
+  CHECK(in == 6);
+  CHECK(sel == 3);
+  CHECK(view.kind == "jobfair.nearby");
+  CHECK(view.status == "open");
+  CHECK(view.headline == "Expo");
+  CHECK(view.ttlSeconds == 120);
+  CHECK(view.lines.size() == 3);
+  if (view.lines.size() == 3) {
+    CHECK(view.lines[0] == "A01 \xE5\x8D\x8E\xE4\xB8\xBA");
+    CHECK(view.lines[1] == "A04 Acme");
+    CHECK(view.lines[2] == "A05 Beta");
+  }
+}
+
+void testBoothsViewRejectsWhenNothingDisplayable() {
+  passport::GatewayView view;
+  size_t in = 0;
+  size_t sel = 0;
+  CHECK(!passport::parseBoothsView(
+      "{\"event_name\":\"Expo\",\"event_status\":\"open\",\"booths\":["
+      "{\"booth_no\":\"A02\",\"short_name\":\"\"},"
+      "{\"booth_no\":\"A03\",\"short_name\":\"01234567890123456789\"}]}",
+      view, &in, &sel));
+  CHECK(in == 2);
+  CHECK(sel == 0);
+  CHECK(!passport::parseBoothsView("{not json", view));
+  CHECK(!passport::parseBoothsView(
+      "{\"event_name\":\"Expo\",\"event_status\":\"open\"}", view));
+}
+
+void testBoothsViewClipsHeadlineToTwentyFourChars() {
+  passport::GatewayView view;
+  const bool ok = passport::parseBoothsView(
+      "{\"event_name\":\"ABCDEFGHIJKLMNOPQRSTUVWXYZ1234\","
+      "\"event_status\":\"closed\",\"booths\":["
+      "{\"booth_no\":\"B01\",\"short_name\":\"Beta\"}]}",
+      view);
+  CHECK(ok);
+  CHECK(view.headline.size() == 24);
+  CHECK(view.status == "closed");
+  CHECK(view.lines.size() == 1);
+  if (view.lines.size() == 1) CHECK(view.lines[0] == "B01 Beta");
+}
+
 void testKeepsMultiByteCharactersIntact() {
   passport::GatewayView view;
   const bool ok = passport::parseResultView(
@@ -153,6 +212,9 @@ int main() {
   testDefaultsTtlToSixtySeconds();
   testCoercesNonStringLineEntriesToEmpty();
   testClearsLinesBetweenCalls();
+  testBoothsViewSelectsUpToThreeAndSkipsBadRows();
+  testBoothsViewRejectsWhenNothingDisplayable();
+  testBoothsViewClipsHeadlineToTwentyFourChars();
   testKeepsMultiByteCharactersIntact();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
