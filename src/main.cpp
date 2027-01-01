@@ -44,6 +44,8 @@ constexpr const char* kPassportTxUuid = "02536e6f-96a2-4efb-91ae-d133d27a084e";
 constexpr uint32_t kHelloTimeoutMs = 10000;
 constexpr uint32_t kPingIntervalMs = 10000;
 constexpr uint32_t kWifiWaitMs = 15000;
+constexpr uint32_t kBleScanDurationSecs = 1;
+constexpr uint32_t kBleScanRestartGapMs = 4000;
 constexpr int kMaxPeers = 3;
 
 // --- 后端接入地址 ---
@@ -1160,6 +1162,8 @@ class PeerClientCallbacks : public NimBLEClientCallbacks {
   void onDisconnect(NimBLEClient* pClient) override {
     (void)pClient;
     if (g_peers[index_].state != PeerState::kFree) {
+      logPeer(index_, "client disconnect addr=" + g_peers[index_].address +
+                          " short=" + g_peers[index_].shortId);
       g_peers[index_].state = PeerState::kDisconnected;
       g_peers[index_].lastInfo = "disconnected";
     }
@@ -1533,8 +1537,7 @@ void loop() {
   // 后到的候选会覆盖先到的候选，最后只剩一条 —— 而那条通常还是已经连着的牌，
   // 新上电的牌于是永远排不上队。现在改成：扫描回调只负责入队，
   // loop 每次取一个候选去连。
-  if (!g_paused && findFreePeer() >= 0 && millis() >= g_nextScanAtMs) {
-    g_nextScanAtMs = millis() + 200;
+  if (!g_paused && findFreePeer() >= 0) {
     std::string address;
     while (takeTarget(address)) {
       if (isSavedPeerAddress(address)) continue;  // 已经连上了，丢掉即可
@@ -1544,8 +1547,11 @@ void loop() {
       startPeerConnection(address);
       break;  // 一次只连一个：连接过程是阻塞的
     }
-    if (g_scan != nullptr && !g_scan->isScanning()) {
-      g_scan->start(2, false);
+    if (g_scan != nullptr && !g_scan->isScanning() &&
+        millis() >= g_nextScanAtMs) {
+      g_nextScanAtMs = millis() + kBleScanRestartGapMs;
+      logPeer(-1, "ble scan start window=1s cycle=5s");
+      g_scan->start(kBleScanDurationSecs, false);
     }
   }
 
